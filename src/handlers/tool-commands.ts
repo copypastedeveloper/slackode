@@ -12,6 +12,7 @@ import { restartServer } from "../opencode-server.js";
 import { MCPOAuthProvider } from "../mcp/oauth-provider.js";
 import { configureButtonBlock } from "./tool-configure.js";
 import { Action } from "../constants.js";
+import { unwrapSlackLink } from "../utils/formatting.js";
 
 /** Would this tool be included in the generated config? */
 function isToolActive(tool: { enabled: number; mcp_type: string; auth_type: AuthType }, key: string | undefined): boolean {
@@ -194,8 +195,7 @@ export async function advanceToolAdd(
       return "MCP command? (space-separated, e.g. `npx -y @sentry/mcp-server`)";
     }
     case "mcp_url": {
-      // Slack auto-links URLs with angle brackets — strip them
-      const url = input.replace(/^<|>$/g, "");
+      const url = unwrapSlackLink(input);
       state.mcpUrl = url;
       state.step = "auth_type";
       return "Authentication type?\n• `api-key` — static API key (Bearer token)\n• `oauth` — OAuth 2.0 flow";

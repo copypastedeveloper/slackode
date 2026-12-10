@@ -6,6 +6,7 @@ import {
 } from "../sessions.js";
 import { addRepo, pullAllRepos, nameFromUrl } from "../repo-manager.js";
 import { writeSkillManifest } from "../skill-manifest.js";
+import { unwrapSlackLink } from "../utils/formatting.js";
 
 /**
  * Handle `repo <subcommand>` commands from Slack.
@@ -49,10 +50,10 @@ export async function handleRepoCommand(
     if (addMatch[2]) {
       // repo add <name> <url>
       name = addMatch[1];
-      url = addMatch[2].replace(/^<|>$/g, ""); // strip Slack auto-link brackets
+      url = unwrapSlackLink(addMatch[2]);
     } else {
       // repo add <url> — derive name from URL
-      url = addMatch[1].replace(/^<|>$/g, "");
+      url = unwrapSlackLink(addMatch[1]);
       name = nameFromUrl(url);
     }
 
