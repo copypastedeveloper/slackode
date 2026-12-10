@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { formatResponse, normalizeTables } from "./formatting.js";
+import { formatResponse, normalizeTables, unwrapSlackLink } from "./formatting.js";
 
 // Shape of a real reply whose tables reached Slack as raw pipes: each numbered
 // item is followed directly by an unindented table and then bullets.
@@ -51,5 +51,22 @@ describe("normalizeTables", () => {
   it("ignores a delimiter row whose cell count differs from the header", () => {
     const md = "a | b\n---\n";
     assert.equal(normalizeTables(md), md);
+  });
+});
+
+describe("unwrapSlackLink", () => {
+  const url = "https://github.com/narmi/banking-mcp.git";
+
+  it("drops the label Slack adds to a typed URL", () => {
+    assert.equal(unwrapSlackLink(`<${url}|github.com/narmi/banking-mcp.git>`), url);
+  });
+
+  it("unwraps a link without a label", () => {
+    assert.equal(unwrapSlackLink(`<${url}>`), url);
+  });
+
+  it("leaves other text unchanged", () => {
+    assert.equal(unwrapSlackLink(url), url);
+    assert.equal(unwrapSlackLink("banking-mcp"), "banking-mcp");
   });
 });

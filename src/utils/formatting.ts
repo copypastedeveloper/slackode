@@ -157,3 +157,11 @@ export function markdownToPlainText(markdown: string): string {
   return blocksToPlainText(blocks);
 }
 
+/**
+ * Return the URL inside a Slack link (`<url>` or `<url|label>`), or the text
+ * unchanged if it is not one. Slack sends typed URLs with a label, such as
+ * `<https://github.com/org/repo.git|github.com/org/repo.git>`.
+ */
+export function unwrapSlackLink(text: string): string {
+  return text.match(/^<([^|>]+)(?:\|[^>]*)?>$/)?.[1] ?? text;
+}
