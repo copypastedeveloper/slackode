@@ -5,6 +5,7 @@ import { ensureFreshToken } from "./mcp/oauth-refresh.js";
 import { setActiveTools } from "./active-tools.js";
 import { listSurfaces } from "./surfaces/registry.js";
 import { NO_SCHEDULER_AGENT } from "./constants.js";
+import { applyBedrockInferenceProfile } from "./bedrock-profile.js";
 
 /** Path to the pristine base config (without MCP injections). */
 const BASE_CONFIG_PATH = process.env.BASE_CONFIG_PATH ?? "/app/opencode.json";
@@ -27,6 +28,16 @@ export async function writeOpencodeConfig(repoDir: string, mode: ConfigMode = "q
   const provider = process.env.PROVIDER ?? "github-copilot";
   const model = process.env.MODEL ?? "claude-sonnet-4.6";
   config.model = `${provider}/${model}`;
+
+  // Optional: send MODEL through a Bedrock application inference profile so
+  // its spend can be attributed by tag. MODEL stays the catalog ID.
+  const profileArn = process.env.BEDROCK_INFERENCE_PROFILE_ARN;
+  const jobsModelRef = process.env.JOBS_MODEL
+    ? (process.env.JOBS_MODEL.includes("/") ? process.env.JOBS_MODEL : `${provider}/${process.env.JOBS_MODEL}`)
+    : config.model;
+  if (applyBedrockInferenceProfile(config, provider, model, profileArn) && jobsModelRef !== config.model) {
+    console.warn(`[config] JOBS_MODEL ${jobsModelRef} differs from MODEL, so scheduled jobs bypass the inference profile.`);
+  }
 
   // Scheduled jobs can run on a cheaper model and/or a lower reasoning-effort
   // variant — unattended recipes don't need the flagship thinking hard.
