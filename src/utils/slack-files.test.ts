@@ -4,6 +4,7 @@ import type { WebClient } from "@slack/web-api";
 import { downloadTurnFiles, type SlackFile } from "./slack-files.js";
 
 process.env.SESSIONS_DB_PATH = ":memory:";
+const { getDb } = await import("../db/index.js");
 const { saveSession, deleteSessionMapping } = await import("../db/sessions.js");
 const { saveCodingSession, updateCodingSessionOpencode } = await import("../db/coding.js");
 const { attachedFiles, rememberFiles } = await import("../db/session-files.js");
@@ -65,6 +66,16 @@ describe("Slack turn attachments", () => {
     for (const key of first.keys) assert.match(key, /^[a-f0-9]{64}$/);
     await downloadTurnFiles(client, [], [a, b], new Set(first.keys));
     assert.equal(fetch.mock.callCount(), 2);
+  });
+
+  it("keeps the turn usable when attachment history cannot be read or written", () => {
+    saveSession("t3", "qa3");
+    const db = getDb();
+    db.exec(`UPDATE sessions SET attached_files = 'invalid' WHERE thread_key = 't3'`);
+    assert.equal(attachedFiles("qa", "t3", "qa3").size, 0);
+    db.exec(`CREATE TEMP TRIGGER deny_files BEFORE UPDATE OF attached_files ON sessions
+      WHEN NEW.thread_key = 't3' BEGIN SELECT RAISE(ABORT, 'unavailable'); END`);
+    assert.doesNotThrow(() => rememberFiles("qa", "t3", "qa3", ["A"]));
   });
 
   it("isolates coding and Q&A sessions and ignores late completions after replacement", () => {
