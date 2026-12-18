@@ -54,6 +54,12 @@ interface Thread {
 
 export function createTurnRunner(deps: TurnRunnerDeps) {
   const threads = new Map<string, Thread>();
+  /**
+   * File IDs each session has already been sent. Slack hands us every file in
+   * the thread on every turn; re-attaching them stacks duplicate images in the
+   * session history until OpenCode runs out of memory loading it.
+   */
+  const sentFiles = new Map<string, Set<string>>();
 
   const stop = (run: ActiveRun) => requestStop(run, deps.abortServerSide);
 
@@ -127,10 +133,15 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
       ...request.context,
       customPrompt: request.context.customPrompt ?? scope.customPrompt,
     };
+    // A new or compacted session has lost earlier attachments, so it gets them all.
+    const alreadySent = needsFullContext ? undefined : sentFiles.get(sessionId);
+    const files = alreadySent
+      ? request.files?.filter((f) => !f.id || !alreadySent.has(f.id))
+      : request.files;
     const askOpts: AskQuestionOpts = {
       question: request.question,
       ctx: context,
-      files: request.files,
+      files,
       agent: request.agent ?? scope.agent,
       tools: request.tools ?? scope.tools,
       repo: request.repo ?? scope.repo,
@@ -184,6 +195,15 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
     if (run.stopRequested || !result) {
       await surface.stopped?.();
       return "stopped";
+    }
+
+    if (!result.deadSession) {
+      const ids = (files ?? []).flatMap((f) => (f.id ? [f.id] : []));
+      if (ids.length > 0) {
+        const seen = needsFullContext ? new Set<string>() : (sentFiles.get(sessionId) ?? new Set<string>());
+        for (const id of ids) seen.add(id);
+        sentFiles.set(sessionId, seen);
+      }
     }
 
     // Wedged session (never started the turn): retire the thread mapping so the

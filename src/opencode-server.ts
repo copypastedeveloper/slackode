@@ -8,7 +8,8 @@ const HEALTH_URL = `http://${HOSTNAME}:${PORT}/global/health`;
 
 let serverProcess: ChildProcess | null = null;
 let restarting = false;
-let stopping = false;
+/** Processes we stopped on purpose; their exit must not trigger an auto-restart. */
+const stoppedProcs = new WeakSet<ChildProcess>();
 let restartResolvers: Array<() => void> = [];
 let repoDir: string;
 
@@ -56,12 +57,13 @@ export async function startServer(): Promise<void> {
     console.error("[server] Failed to start OpenCode:", err);
   });
 
-  serverProcess.on("exit", (code, signal) => {
+  const proc = serverProcess;
+  proc.on("exit", (code, signal) => {
     console.log(`[server] OpenCode exited (code=${code}, signal=${signal})`);
-    serverProcess = null;
+    if (serverProcess === proc) serverProcess = null;
 
     // Auto-restart only when this exit was unexpected — not a managed restart or shutdown.
-    if (!restarting && !stopping) {
+    if (!restarting && !stoppedProcs.has(proc)) {
       console.warn("[server] Unexpected exit — restarting automatically...");
       startServer().catch((err) => {
         console.error("[server] Auto-restart failed:", err);
@@ -79,8 +81,8 @@ export async function stopServer(): Promise<void> {
   if (!serverProcess) return;
 
   console.log("[server] Stopping OpenCode server...");
-  stopping = true;
   const proc = serverProcess;
+  stoppedProcs.add(proc);
   serverProcess = null;
 
   // Try graceful shutdown via API first

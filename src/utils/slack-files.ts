@@ -118,6 +118,7 @@ async function downloadAsDataUri(file: SlackFile, client: WebClient): Promise<Co
   const base64 = buffer.toString("base64");
 
   return {
+    id: file.id,
     mime: file.mimetype,
     filename: file.name,
     dataUri: `data:${file.mimetype};base64,${base64}`,

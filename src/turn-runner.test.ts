@@ -123,6 +123,34 @@ describe("runTurn", () => {
     assert.equal(plain.asks[0].isNewSession, false);
   });
 
+  it("only sends files the session hasn't already received", async () => {
+    const t = setup();
+    const s = new FakeSurface();
+    const file = (id: string) => ({ id, mime: "image/png", filename: `${id}.png`, dataUri: "data:", sizeBytes: 1 });
+    await t.runTurn(s, req({ files: [file("F1"), file("F2")] }));
+    await t.runTurn(s, req({ files: [file("F1"), file("F2"), file("F3")] }));
+    assert.deepEqual(t.asks.map((a) => a.files?.map((f) => f.id)), [["F1", "F2"], ["F3"]]);
+  });
+
+  it("re-sends every file after compaction", async () => {
+    const t = setup();
+    const s = new FakeSurface();
+    const files = [{ id: "F1", mime: "image/png", filename: "a.png", dataUri: "data:", sizeBytes: 1 }];
+    await t.runTurn(s, req({ files }));
+    t.compacted.set("t1", true);
+    await t.runTurn(s, req({ files }));
+    assert.deepEqual(t.asks.map((a) => a.files?.length), [1, 1]);
+  });
+
+  it("re-sends files when the turn didn't reach a live session", async () => {
+    const t = setup({ ask: async () => ({ text: "", isQuestion: false, compacted: false, deadSession: true }) });
+    const s = new FakeSurface();
+    const files = [{ id: "F1", mime: "image/png", filename: "a.png", dataUri: "data:", sizeBytes: 1 }];
+    await t.runTurn(s, req({ files }));
+    await t.runTurn(s, req({ files }));
+    assert.deepEqual(t.asks.map((a) => a.files?.length), [1, 1]);
+  });
+
   it("flags compaction that happens during the turn", async () => {
     const t = setup({ ask: async () => ({ text: "a", isQuestion: false, compacted: true }) });
     await t.runTurn(new FakeSurface(), req());
