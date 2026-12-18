@@ -11,8 +11,8 @@ import {
   listCodingAgents,
 } from "../coding-session.js";
 import { getSlackContext, fetchThreadContext, fetchLinkedThreads, toConversationContext, type SlackContext } from "../utils/slack-context.js";
-import { downloadFiles, type SlackFile } from "../utils/slack-files.js";
-import type { ConvertedFile } from "../attachments.js";
+import { downloadTurnFiles, type SlackFile } from "../utils/slack-files.js";
+import { attachedFiles, rememberFiles } from "../db/session-files.js";
 import { createProgressUpdater } from "../utils/progress.js";
 import { safePostResponse } from "../surfaces/slack.js";
 import { Action, BlockPrefix, MAX_AGENT_BUTTONS, MAX_REPO_BUTTONS, HOSTNAME } from "../constants.js";
@@ -207,21 +207,19 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
   try {
     // Fetch thread context if mid-thread — includes the prior Q&A conversation
     // so the coding agent knows what was discussed before "code" was invoked.
-    let allFiles = [...eventFiles];
+    let threadFiles: SlackFile[] = [];
     if (isThread) {
       const ctx = await fetchThreadContext(client, channelId, threadTs, eventTs, botUserId);
       if (ctx.text) {
         slackCtx.threadContext = ctx.text;
       }
-      if (ctx.files.length > 0) {
-        allFiles = [...allFiles, ...ctx.files];
-      }
+      threadFiles = ctx.files;
     }
 
-    // Download files
-    const files = allFiles.length > 0
-      ? await downloadFiles(allFiles, client)
+    const attached = session.opencodeSessionId && threadFiles.length
+      ? attachedFiles("coding", threadTs, session.opencodeSessionId)
       : undefined;
+    const { files, keys } = await downloadTurnFiles(client, eventFiles, threadFiles, attached);
 
     const question = text || "Continue with the task.";
 
@@ -250,6 +248,10 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
     });
 
     progress.stop();
+
+    if (session.opencodeSessionId && !result.failed && !result.capped && !result.deadSession) {
+      rememberFiles("coding", threadTs, session.opencodeSessionId, keys);
+    }
 
     // Check if the session was cancelled/destroyed while the agent was working.
     // If so, discard the response silently — the cancel handler already notified the user.
@@ -306,6 +308,7 @@ interface PendingCodingRequest {
   client: WebClient;
   slackCtx: SlackContext;
   files: SlackFile[];
+  eventTs: string;
   isThread: boolean;
   botUserId?: string;
   repoName?: string;
@@ -366,7 +369,7 @@ export async function resumeCodingWithAgent(
     channelId: pending.channelId,
     userId: pending.userId,
     threadTs: pending.threadTs,
-    eventTs: pending.threadTs,
+    eventTs: pending.eventTs,
     isThread: pending.isThread,
     botUserId: pending.botUserId,
     client: pending.client,
@@ -395,6 +398,7 @@ export async function resumeCodingAfterPATConnect(
     client: pending.client,
     slackCtx: pending.slackCtx,
     files: pending.files,
+    eventTs: pending.eventTs,
     isThread: pending.isThread,
     botUserId: pending.botUserId,
   });
@@ -513,6 +517,7 @@ interface CodeStartOpts {
   client: WebClient;
   slackCtx: SlackContext;
   files: SlackFile[];
+  eventTs: string;
   isThread: boolean;
   botUserId?: string;
 }
@@ -527,7 +532,7 @@ interface CodeStartOpts {
  * 4. After agent is selected (or no repo agents) → proceed to coding
  */
 export async function handleCodeStart(opts: CodeStartOpts): Promise<void> {
-  const { description, agent, channelId, userId, threadTs, client, slackCtx, files: eventFiles, isThread, botUserId } = opts;
+  const { description, agent, channelId, userId, threadTs, client, slackCtx, files: eventFiles, eventTs, isThread, botUserId } = opts;
 
   // ── PAT gate: require GitHub connection before starting a coding session ──
   purgeStalePendingRequests();
@@ -536,7 +541,7 @@ export async function handleCodeStart(opts: CodeStartOpts): Promise<void> {
     // Store pending request so we can resume after PAT connect
     pendingCodingRequests.set(threadTs, {
       description, agent, channelId, userId, threadTs, client, slackCtx,
-      files: eventFiles, isThread, botUserId, createdAt: Date.now(),
+      files: eventFiles, eventTs, isThread, botUserId, createdAt: Date.now(),
     });
 
     await client.chat.postMessage({
@@ -605,7 +610,7 @@ export async function handleCodeStart(opts: CodeStartOpts): Promise<void> {
     // Store pending request — session created after repo selection
     pendingCodingRequests.set(threadTs, {
       description, channelId, userId, threadTs, client, slackCtx,
-      files: eventFiles, isThread, botUserId, createdAt: Date.now(),
+      files: eventFiles, eventTs, isThread, botUserId, createdAt: Date.now(),
     });
     return;
   }
@@ -613,7 +618,7 @@ export async function handleCodeStart(opts: CodeStartOpts): Promise<void> {
   // Single repo (or explicit agent) — create session immediately
   await createSessionAndProceed({
     description, agent, channelId, userId, threadTs, client, slackCtx,
-    files: eventFiles, isThread, botUserId,
+    files: eventFiles, eventTs, isThread, botUserId,
   });
 }
 
@@ -647,6 +652,7 @@ export async function resumeCodingWithRepo(
     client: pending.client,
     slackCtx: pending.slackCtx,
     files: pending.files,
+    eventTs: pending.eventTs,
     isThread: pending.isThread,
     botUserId: pending.botUserId,
     repoName,
@@ -658,7 +664,7 @@ export async function resumeCodingWithRepo(
  * Shared by handleCodeStart (single repo) and resumeCodingWithRepo (after repo selection).
  */
 async function createSessionAndProceed(opts: CodeStartOpts & { repoName?: string }): Promise<void> {
-  const { description, agent, channelId, userId, threadTs, client, slackCtx, files: eventFiles, isThread, botUserId, repoName } = opts;
+  const { description, agent, channelId, userId, threadTs, client, slackCtx, files: eventFiles, eventTs, isThread, botUserId, repoName } = opts;
 
   const startMsg = await client.chat.postMessage({
     channel: channelId,
@@ -685,7 +691,7 @@ async function createSessionAndProceed(opts: CodeStartOpts & { repoName?: string
         // Store/update pending request and show agent selection
         pendingCodingRequests.set(threadTs, {
           description: enrichedDescription, channelId, userId, threadTs, client, slackCtx,
-          files: eventFiles, isThread, botUserId, repoName, createdAt: Date.now(),
+          files: eventFiles, eventTs, isThread, botUserId, repoName, createdAt: Date.now(),
         });
 
         const agentButtons: KnownBlock = {
@@ -739,7 +745,7 @@ async function createSessionAndProceed(opts: CodeStartOpts & { repoName?: string
       channelId,
       userId,
       threadTs,
-      eventTs: threadTs,
+      eventTs,
       isThread,
       botUserId,
       client,

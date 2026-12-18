@@ -176,6 +176,11 @@ export function getDb(): Database.Database {
         last_activity_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
+    for (const table of ["sessions", "coding_sessions"]) {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'attached_files'").get(table)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN attached_files TEXT NOT NULL DEFAULT '[]'`);
+      }
+    }
     db.exec(`
       CREATE TABLE IF NOT EXISTS permissions (
         user_id TEXT PRIMARY KEY,

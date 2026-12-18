@@ -355,3 +355,47 @@ describe("runTurn threads", () => {
     assert.equal(t.asks.length, 0);
   });
 });
+
+describe("queued attachments", () => {
+  it("selects attachments against the resolved session after the previous answer", async () => {
+    const t = setup();
+    let attached = false;
+    const file = { filename: "a.png", dataUri: "data:image/png;base64,eA==", mime: "image/png", sizeBytes: 1 };
+    const prepareAttachments = async (sessionId: string) => {
+      assert.equal(sessionId, "s1");
+      return {
+        question: "file question",
+        files: attached ? [] : [file],
+        onSuccess: () => { attached = true; },
+      };
+    };
+    await Promise.all([
+      t.runTurn(new FakeSurface("t1", "a"), req({ prepareAttachments })),
+      t.runTurn(new FakeSurface("t1", "b"), req({ prepareAttachments })),
+    ]);
+    assert.equal(t.asks[0].question, "file question");
+    assert.deepEqual(t.asks.map(a => a.files), [[file], []]);
+  });
+
+  it("leaves files eligible after a failed, capped, retired or thrown turn", async () => {
+    const prepareAttachments = async () => ({ files: [], onSuccess: () => assert.fail("marked as delivered") });
+    for (const flags of [{ failed: true }, { capped: true }, { deadSession: true }]) {
+      const t = setup({ ask: async () => ({ text: "partial", isQuestion: false, compacted: false, ...flags }) });
+      await t.runTurn(new FakeSurface(), req({ prepareAttachments }));
+    }
+    const t = setup({ ask: async () => { throw new Error("unavailable"); } });
+    await assert.rejects(t.runTurn(new FakeSurface(), req({ prepareAttachments })), /unavailable/);
+  });
+
+  it("doesn't ask or record files if stopped during download", async () => {
+    const t = setup();
+    const outcome = await t.runTurn(new FakeSurface(), req({
+      prepareAttachments: async () => {
+        t.stopThread("t1");
+        return { files: [], onSuccess: () => assert.fail("marked as delivered") };
+      },
+    }));
+    assert.equal(outcome, "stopped");
+    assert.equal(t.asks.length, 0);
+  });
+});

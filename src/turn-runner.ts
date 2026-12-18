@@ -32,6 +32,12 @@ export interface TurnRequest {
   question: string;
   context: ConversationContext;
   files?: ConvertedFile[];
+  /** Wait for queued turns and session replacement before selecting attachments. */
+  prepareAttachments?: (sessionId: string) => Promise<{
+    files: ConvertedFile[];
+    question?: string;
+    onSuccess: () => void;
+  }>;
   // Overrides for the scope's configured values.
   agent?: string;
   tools?: string[];
@@ -149,7 +155,14 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
     };
 
     let result: AskResult | undefined;
+    let onSuccess: (() => void) | undefined;
     try {
+      if (!run.stopRequested && request.prepareAttachments) {
+        const prepared = await request.prepareAttachments(sessionId);
+        askOpts.files = prepared.files;
+        askOpts.question = prepared.question ?? askOpts.question;
+        onSuccess = prepared.onSuccess;
+      }
       if (!run.stopRequested) {
         try {
           result = await deps.ask(askOpts);
@@ -199,6 +212,7 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
       deps.sessions.setCompacted(threadKey, true);
     }
 
+    if (!result.failed && !result.capped && !result.deadSession) onSuccess?.();
     await surface.reply(result.text, { sessionId, capped: !!result.capped, failed: !!result.failed });
     return "answered";
   }

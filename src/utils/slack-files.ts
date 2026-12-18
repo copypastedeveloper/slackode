@@ -2,6 +2,7 @@
  * Download Slack file attachments and convert to base64 data URIs
  * for passing to OpenCode as FilePartInput.
  */
+import { createHash } from "node:crypto";
 import type { WebClient } from "@slack/web-api";
 
 export interface SlackFile {
@@ -133,6 +134,7 @@ export async function downloadFiles(
   files: SlackFile[],
   client: WebClient,
   allowedMimes: Set<string> = MODEL_MIMES,
+  onDownload?: (file: SlackFile) => void,
 ): Promise<ConvertedFile[]> {
   const supported = filterFiles(files, allowedMimes);
   if (supported.length === 0) return [];
@@ -142,6 +144,7 @@ export async function downloadFiles(
     try {
       const converted = await downloadAsDataUri(file, client);
       results.push(converted);
+      onDownload?.(file);
     } catch (err) {
       console.error(`Error downloading file ${file.name}:`, err);
     }
@@ -149,3 +152,29 @@ export async function downloadFiles(
   return results;
 }
 
+
+function fileKey(file: SlackFile): string {
+  return file.id || createHash("sha256").update(file.url_private || file.url_private_download || "").digest("hex");
+}
+
+/** Give current attachments priority over thread history, including explicit re-shares. */
+export async function downloadTurnFiles(
+  client: WebClient,
+  current: SlackFile[],
+  history: SlackFile[],
+  attached: ReadonlySet<string> = new Set(),
+) {
+  const pending = new Map<string, SlackFile>();
+  for (const file of current) pending.set(fileKey(file), file);
+  let reused = false;
+  for (const file of history) {
+    const key = fileKey(file);
+    if (pending.has(key)) continue;
+    if (attached.has(key)) reused = true;
+    else pending.set(key, file);
+  }
+
+  const keys: string[] = [];
+  const files = await downloadFiles([...pending.values()], client, MODEL_MIMES, (file) => keys.push(fileKey(file)));
+  return { files, keys, reused };
+}

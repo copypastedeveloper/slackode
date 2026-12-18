@@ -3,8 +3,8 @@ import { hasRole } from "../sessions.js";
 import { isRestarting } from "../opencode-server.js";
 import { getActiveCodingSession } from "../coding-session.js";
 import { getSlackContext, fetchThreadContext, fetchLinkedThreads, toConversationContext, type SlackContext } from "../utils/slack-context.js";
-import { downloadFiles, TEXT_MIMES, type SlackFile } from "../utils/slack-files.js";
-import type { ConvertedFile } from "../attachments.js";
+import { downloadFiles, downloadTurnFiles, TEXT_MIMES, type SlackFile } from "../utils/slack-files.js";
+import { attachedFiles, rememberFiles } from "../db/session-files.js";
 import { SlackSurface } from "../surfaces/slack.js";
 import { runTurn } from "../surfaces/run-turn.js";
 import { handleConfigCommand } from "./config-commands.js";
@@ -267,6 +267,7 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
         slackCtx,
         files: eventFiles,
         isThread,
+        eventTs,
         botUserId,
       });
       return;
@@ -284,24 +285,28 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
   try {
     // ── Thread context + thread files ──
     let threadContext: string | undefined;
-    let allFiles = [...eventFiles];
+    let threadFiles: SlackFile[] = [];
     if (isThread) {
       const ctx = await fetchThreadContext(
         client, channelId, threadTs, eventTs, botUserId,
       );
       threadContext = ctx.text || undefined;
-      if (ctx.files.length > 0) {
-        allFiles = [...allFiles, ...ctx.files];
-      }
+      threadFiles = ctx.files;
     }
 
-    // ── Download files ──
-    const files = allFiles.length > 0
-      ? await downloadFiles(allFiles, client)
-      : undefined;
-
-    // If there was no text, no files, and no thread context, show an error
-    if (!question && (!files || files.length === 0) && !threadContext) {
+    await handleQuestion({
+      client,
+      channel: channelId,
+      threadTs,
+      placeholderTs,
+      question,
+      slackCtx,
+      threadContext,
+      eventFiles,
+      threadFiles,
+    });
+  } catch (error) {
+    if (error instanceof NoUsableFiles) {
       await client.chat.update({
         channel: channelId,
         ts: placeholderTs,
@@ -309,24 +314,6 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
       });
       return;
     }
-
-    // Default question: use file-oriented prompt if files exist, otherwise
-    // a generic prompt that lets thread context drive the answer.
-    const finalQuestion = question || (files && files.length > 0
-      ? "What is in this file?"
-      : "Can you help with this?");
-
-    await handleQuestion({
-      client,
-      channel: channelId,
-      threadTs,
-      placeholderTs,
-      question: finalQuestion,
-      slackCtx,
-      threadContext,
-      files,
-    });
-  } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
     console.error(`[${channelType}] Error:`, err.message);
     if (err.stack) console.error(err.stack);
@@ -344,6 +331,8 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
 
 // ── handleQuestion: Q&A pipeline ──
 
+class NoUsableFiles extends Error {}
+
 export interface HandleQuestionOpts {
   client: WebClient;
   channel: string;
@@ -353,13 +342,13 @@ export interface HandleQuestionOpts {
   slackCtx: SlackContext;
   /** Pre-fetched thread context for mid-thread @mentions. */
   threadContext?: string;
-  /** File attachments (images/PDFs) converted to data URIs. */
-  files?: ConvertedFile[];
+  eventFiles: SlackFile[];
+  threadFiles: SlackFile[];
 }
 
 /** Slack Q&A turn for mentions and DMs: builds the prompt context and hands off to the turn runner. */
 export async function handleQuestion(opts: HandleQuestionOpts): Promise<void> {
-  const { client, channel, threadTs, placeholderTs, question, slackCtx, threadContext, files } = opts;
+  const { client, channel, threadTs, placeholderTs, question, slackCtx, threadContext, eventFiles, threadFiles } = opts;
   const surface = new SlackSurface({ client, channel, threadTs, placeholderTs, userId: slackCtx.userId });
 
   // Skip the Slack lookups below when the turn can't start anyway.
@@ -380,6 +369,15 @@ export async function handleQuestion(opts: HandleQuestionOpts): Promise<void> {
     question,
     // threadTs is surfaced so scheduler tools can tag jobs with their origin thread.
     context: toConversationContext({ ...slackCtx, threadTs, threadContext, linkedThreadContext }),
-    files,
+    prepareAttachments: async (sessionId) => {
+      const attached = threadFiles.length ? attachedFiles("qa", threadTs, sessionId) : undefined;
+      const { files, keys, reused } = await downloadTurnFiles(client, eventFiles, threadFiles, attached);
+      if (!question && !files.length && !reused && !threadContext) throw new NoUsableFiles();
+      return {
+        files,
+        question: question || (files.length || reused ? "What is in this file?" : "Can you help with this?"),
+        onSuccess: () => rememberFiles("qa", threadTs, sessionId, keys),
+      };
+    },
   });
 }

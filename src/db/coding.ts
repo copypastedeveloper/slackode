@@ -93,7 +93,7 @@ export function updateCodingSessionStatus(threadKey: string, status: string): vo
 
 export function updateCodingSessionOpencode(threadKey: string, sessionId: string): void {
   getDb()
-    .prepare("UPDATE coding_sessions SET opencode_session_id = ?, last_activity_at = unixepoch() WHERE thread_key = ?")
+    .prepare("UPDATE coding_sessions SET opencode_session_id = ?, attached_files = '[]', last_activity_at = unixepoch() WHERE thread_key = ?")
     .run(sessionId, threadKey);
 }
 
