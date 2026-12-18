@@ -1,35 +1,20 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createOpencodeClient } from "@opencode-ai/sdk";
+import { createServerSupervisor } from "./opencode-supervisor.js";
 import { writeOpencodeConfig } from "./opencode-config.js";
 import { HOSTNAME, QA_SERVER_PORT, waitForHealth } from "./constants.js";
 
 const PORT = QA_SERVER_PORT;
 const HEALTH_URL = `http://${HOSTNAME}:${PORT}/global/health`;
 
-let serverProcess: ChildProcess | null = null;
-let restarting = false;
-let stopping = false;
-let restartResolvers: Array<() => void> = [];
 let repoDir: string;
 
-/**
- * Check if the OpenCode server is currently restarting.
- * Used by handleQuestion to show a "reconfiguring" message.
- */
-export function isRestarting(): boolean {
-  return restarting;
-}
-
-/**
- * Returns a promise that resolves when the current restart completes.
- * Resolves immediately if not currently restarting.
- */
-export function waitForRestart(): Promise<void> {
-  if (!restarting) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    restartResolvers.push(resolve);
-  });
-}
+export const { startServer, stopServer, restartServer, waitForRestart, isRestarting } = createServerSupervisor({
+  configure: () => writeOpencodeConfig(repoDir),
+  spawn: spawnServer,
+  ready: () => waitForHealth({ url: HEALTH_URL, label: "OpenCode server" }),
+  stop: stopChild,
+});
 
 /**
  * Set the repo directory used for config generation and server cwd.
@@ -38,50 +23,26 @@ export function setRepoDir(dir: string): void {
   repoDir = dir;
 }
 
-/**
- * Spawn the OpenCode server and wait for it to become healthy.
- */
-export async function startServer(): Promise<void> {
+function spawnServer(): ChildProcess {
   if (!repoDir) throw new Error("setRepoDir() must be called before startServer()");
 
   console.log("[server] Starting OpenCode server...");
-  serverProcess = spawn("opencode", ["serve", "--port", String(PORT), "--hostname", HOSTNAME], {
+  const proc = spawn("opencode", ["serve", "--port", String(PORT), "--hostname", HOSTNAME], {
     cwd: repoDir,
     stdio: "inherit",
     env: process.env,
     detached: true,
   });
 
-  serverProcess.on("error", (err) => {
+  proc.on("error", (err) => {
     console.error("[server] Failed to start OpenCode:", err);
   });
 
-  serverProcess.on("exit", (code, signal) => {
-    console.log(`[server] OpenCode exited (code=${code}, signal=${signal})`);
-    serverProcess = null;
-
-    // Auto-restart only when this exit was unexpected — not a managed restart or shutdown.
-    if (!restarting && !stopping) {
-      console.warn("[server] Unexpected exit — restarting automatically...");
-      startServer().catch((err) => {
-        console.error("[server] Auto-restart failed:", err);
-      });
-    }
-  });
-
-  await waitForHealth({ url: HEALTH_URL, label: "OpenCode server" });
+  return proc;
 }
 
-/**
- * Gracefully stop the OpenCode server.
- */
-export async function stopServer(): Promise<void> {
-  if (!serverProcess) return;
-
+async function stopChild(proc: ChildProcess): Promise<void> {
   console.log("[server] Stopping OpenCode server...");
-  stopping = true;
-  const proc = serverProcess;
-  serverProcess = null;
 
   // Try graceful shutdown via API first
   try {
@@ -91,6 +52,8 @@ export async function stopServer(): Promise<void> {
   } catch {
     // Server may already be dead — fall through to process kill
   }
+
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
 
   return new Promise<void>((resolve) => {
     // If dispose worked, the process should exit on its own.
@@ -115,24 +78,4 @@ export async function stopServer(): Promise<void> {
       try { proc.kill("SIGTERM"); } catch { /* already dead */ }
     }
   });
-}
-
-/**
- * Regenerate opencode.json from DB, then restart the server.
- * Sets the `restarting` flag so in-flight questions get a friendly message.
- * Returns the elapsed time in seconds.
- */
-export async function restartServer(): Promise<number> {
-  const start = Date.now();
-  restarting = true;
-  try {
-    await writeOpencodeConfig(repoDir);
-    await stopServer();
-    await startServer();
-    return (Date.now() - start) / 1000;
-  } finally {
-    restarting = false;
-    for (const resolve of restartResolvers) resolve();
-    restartResolvers = [];
-  }
 }
