@@ -24,6 +24,9 @@ export interface Surface {
   /**
    * `capped`: best-effort answer cut short by the time limit.
    * `failed`: no real answer; `markdown` is a canned apology.
+   * `unfinished`: the turn ended before the model finished, so `markdown` may be an interim note.
    */
-  reply(markdown: string, meta: { sessionId: string; capped: boolean; failed: boolean }): Promise<void>;
+  reply(
+    markdown: string, meta: { sessionId: string; capped: boolean; failed: boolean; unfinished: boolean },
+  ): Promise<void>;
 }

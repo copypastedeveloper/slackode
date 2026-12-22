@@ -213,7 +213,9 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
     }
 
     if (!result.failed && !result.capped && !result.deadSession) onSuccess?.();
-    await surface.reply(result.text, { sessionId, capped: !!result.capped, failed: !!result.failed });
+    await surface.reply(result.text, {
+      sessionId, capped: !!result.capped, failed: !!result.failed, unfinished: !!result.unfinished,
+    });
     return "answered";
   }
 

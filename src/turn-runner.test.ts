@@ -18,7 +18,7 @@ class FakeSurface implements Surface {
   readonly kind = "fake";
   readonly scopeId = "scope1";
   events: string[] = [];
-  replies: { markdown: string; sessionId: string; capped: boolean; failed: boolean }[] = [];
+  replies: { markdown: string; sessionId: string; capped: boolean; failed: boolean; unfinished: boolean }[] = [];
 
   constructor(readonly threadKey = "t1", readonly runKey = "run1") {}
 
@@ -28,7 +28,7 @@ class FakeSurface implements Surface {
   begin() { this.events.push("begin"); }
   async end() { this.events.push("end"); }
   async stopped() { this.events.push("stopped"); }
-  async reply(markdown: string, meta: { sessionId: string; capped: boolean; failed: boolean }) {
+  async reply(markdown: string, meta: { sessionId: string; capped: boolean; failed: boolean; unfinished: boolean }) {
     this.events.push("reply");
     this.replies.push({ markdown, ...meta });
   }
@@ -86,7 +86,7 @@ describe("runTurn", () => {
     const outcome = await t.runTurn(s, req({ question: "why?" }));
     assert.equal(outcome, "answered");
     assert.deepEqual(s.events, ["begin", "end", "reply"]);
-    assert.deepEqual(s.replies, [{ markdown: "answer", sessionId: "s1", capped: false, failed: false }]);
+    assert.deepEqual(s.replies, [{ markdown: "answer", sessionId: "s1", capped: false, failed: false, unfinished: false }]);
     assert.equal(t.runs.size, 0);
     assert.equal(t.asks[0].question, "why?");
     assert.equal(t.asks[0].sessionId, "s1");
@@ -137,11 +137,12 @@ describe("runTurn", () => {
     assert.equal(s.replies[0].markdown, "sorry");
   });
 
-  it("passes the capped flag through to the reply", async () => {
-    const t = setup({ ask: async () => ({ text: "partial", isQuestion: false, compacted: false, capped: true }) });
+  it("passes the capped and unfinished flags through to the reply", async () => {
+    const t = setup({ ask: async () => ({ text: "partial", isQuestion: false, compacted: false, capped: true, unfinished: true }) });
     const s = new FakeSurface();
     await t.runTurn(s, req());
     assert.equal(s.replies[0].capped, true);
+    assert.equal(s.replies[0].unfinished, true);
   });
 
   it("reports a user stop instead of an answer, and aborts again once settled", async () => {

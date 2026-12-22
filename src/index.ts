@@ -28,6 +28,9 @@ import {
 } from "./handlers/tool-configure.js";
 import { readLinearConfig } from "./surfaces/linear/config.js";
 import { startLinearSurface, type LinearSurfaceHandle } from "./surfaces/linear/index.js";
+import { registerSurface } from "./surfaces/registry.js";
+import { REVIEW_SURFACE, startReviewQueue } from "./surfaces/review-queue.js";
+import { runTurn } from "./surfaces/run-turn.js";
 
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN;
@@ -413,6 +416,7 @@ async function runContextGeneration(): Promise<void> {
 }
 
 let linearSurface: LinearSurfaceHandle | null = null;
+let stopReviewQueue: (() => void) | undefined;
 
 // Start the app
 async function start(): Promise<void> {
@@ -422,6 +426,8 @@ async function start(): Promise<void> {
   if (linearConfig) {
     linearSurface = await startLinearSurface(linearConfig);
   }
+  const reviewQueueUrl = process.env.REVIEW_QUEUE_URL?.trim();
+  if (reviewQueueUrl) registerSurface(REVIEW_SURFACE);
 
   // 1a. Seed tools from tools.json on first boot (getDb() is called lazily inside)
   seedToolsFromFile(TOOLS_SEED_PATH);
@@ -473,6 +479,9 @@ async function start(): Promise<void> {
   // 9. Start the scheduled-jobs tick (needs app.client for posting)
   startScheduler(app.client);
 
+  // 10. Review queued alerts (optional)
+  if (reviewQueueUrl) stopReviewQueue = startReviewQueue(reviewQueueUrl, app.client, runTurn);
+
   // Generate context files after a delay so startup Q&A isn't rate-limited
   const CONTEXT_GEN_STARTUP_DELAY_MS = 5 * 60 * 1000; // 5 minutes
   setTimeout(() => {
@@ -492,6 +501,7 @@ async function shutdown(signal: string): Promise<void> {
   shuttingDown = true;
   console.log(`[shutdown] start (signal=${signal})`);
   try { await linearSurface?.close(); } catch (e) { console.warn("[shutdown] linearSurface.close:", e); }
+  stopReviewQueue?.();
   try { stopScheduler(); } catch (e) { console.warn("[shutdown] stopScheduler:", e); }
   try { stopPeriodicTokenRefresh(); } catch (e) { console.warn("[shutdown] stopPeriodicTokenRefresh:", e); }
   try { stopPeriodicGDocsSync(); } catch (e) { console.warn("[shutdown] stopPeriodicGDocsSync:", e); }
