@@ -271,7 +271,7 @@ export function parseRunOutput(text: string): { post: string; snapshotJson?: str
 }
 
 /** Post markdown via the shared formatter; returns the ts of the first message. */
-async function postFormatted(
+export async function postFormatted(
   client: WebClient, channel: string, markdown: string, threadTs?: string,
 ): Promise<string | undefined> {
   let firstTs: string | undefined;

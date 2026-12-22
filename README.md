@@ -382,6 +382,20 @@ To set it up, a Linear workspace admin creates an app under **Settings â†’ API â
 
 Linear uses the `linear` surface's default tools, set from Slack by an admin: `config set tools linear,sentry --surface linear`. It answers from the default repo.
 
+### Alert reviews (optional)
+
+Slackode can review alerts from another system without anyone mentioning it. Set `REVIEW_QUEUE_URL` to an Amazon SQS queue that receives JSON messages:
+
+```json
+{ "channel": "C0123456789", "text": "192.0.2.4 failed 40 logins in 5 minutes. Is this abuse?" }
+```
+
+It reviews one alert at a time and starts a thread in `channel` only if it finds a problem. Mention it in that thread to ask follow-up questions. If nothing is wrong, it posts nothing and logs that it finished.
+
+Invite Slackode to the channel first. It posts only when it finds a problem, so a missing invite shows up only then. Reviews use the channel's tools, repo and custom instructions, without the scheduler tools. If the channel has no tools of its own, they use the `review` surface's default tools, set from Slack by an admin: `config set tools sentry --surface review`.
+
+An unfinished review stays on the queue and becomes available again after 30 minutes. Give the queue a dead-letter queue with an alarm, so reviews that keep failing get noticed. Slackode needs `sqs:ReceiveMessage` and `sqs:DeleteMessage`, and finds its AWS credentials and region the standard way.
+
 ## Architecture
 
 ```

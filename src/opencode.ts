@@ -220,6 +220,11 @@ export interface AskResult {
   /** True when the turn hit its time cap and `text` is a best-effort answer assembled from partial research. */
   capped?: boolean;
   /**
+   * True when the turn ended before the model finished its answer (time cap, silence, dropped stream), so `text`
+   * is whatever it had written by then.
+   */
+  unfinished?: boolean;
+  /**
    * True when the session never started the turn (zero step-starts) — the
    * session is likely wedged; the caller should retire its thread mapping so
    * the next question gets a fresh session.
@@ -460,7 +465,12 @@ export async function askQuestion(opts: AskQuestionOpts): Promise<AskResult> {
 
   const trimmed = stream.text.trim();
   const isQuestion = trimmed.endsWith("?");
-  return { text: stream.text, isQuestion, compacted: stream.compacted };
+  return {
+    text: stream.text,
+    isQuestion,
+    compacted: stream.compacted,
+    ...(stream.diag.answerCaptured ? {} : { unfinished: true }),
+  };
 }
 
 interface TurnRecordingInput {
