@@ -1,7 +1,7 @@
 /**
  * HTTP listener for Linear: GET /health for the load balancer, and
- * POST /webhooks/linear. Linear wants a 200 within 5 seconds, so a verified
- * event is acknowledged first and handled afterwards.
+ * POST /webhooks/linear. Admission is synchronous and local. Model and API
+ * work starts only after the HTTP acknowledgement.
  */
 import http from "node:http";
 import { verifyLinearWebhook } from "./webhook.js";
@@ -16,6 +16,7 @@ function reply(res: http.ServerResponse, status: number, body = ""): void {
 
 export function createLinearServer(opts: {
   webhookSecret: string;
+  admit?: (payload: Record<string, unknown>) => boolean;
   onEvent: (payload: Record<string, unknown>) => void;
 }): http.Server {
   return http.createServer((req, res) => {
@@ -46,6 +47,12 @@ export function createLinearServer(opts: {
         // Never log the body: it carries issue and comment content.
         console.warn(`[linear] Rejected webhook: ${result.reason}`);
         return reply(res, 401);
+      }
+      try {
+        if (opts.admit && !opts.admit(result.payload)) return reply(res, 200, "ok");
+      } catch {
+        console.warn("[linear] Webhook admission unavailable");
+        return reply(res, 503);
       }
       reply(res, 200, "ok");
       setImmediate(() => opts.onEvent(result.payload));

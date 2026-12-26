@@ -12,6 +12,7 @@ const SCOPES = "read,write,app:mentionable,app:assignable";
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Client-credentials tokens last 30 days; renew well before that. */
 const REFRESH_MARGIN_MS = 60 * 60 * 1000;
+export const ACTIVITY_RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
 
 export type ActivityContent =
   | { type: "thought"; body: string }
@@ -27,6 +28,8 @@ export interface ActivityOpts {
 
 export interface LinearApi {
   createActivity(agentSessionId: string, content: ActivityContent, opts?: ActivityOpts): Promise<void>;
+  /** Verify the session owner and the specific receipt. Never fetch issue or message bodies. */
+  hasActivity?(agentSessionId: string, appUserId: string, activityId: string): Promise<boolean>;
 }
 
 export interface LinearIdentity {
@@ -82,8 +85,8 @@ export class LinearClient implements LinearApi {
     if (res.status === 401 && !retried) return this.graphql<T>(query, variables, true);
     const body = (await res.json().catch(() => ({}))) as { data?: T; errors?: Array<{ message?: string }> };
     if (!res.ok || body.errors?.length || !body.data) {
-      const messages = body.errors?.map((e) => e.message).join("; ");
-      throw new Error(`Linear GraphQL error: HTTP ${res.status}${messages ? ` — ${messages}` : ""}`);
+      // GraphQL messages can echo user-supplied activity contents.
+      throw new Error(`Linear GraphQL error: HTTP ${res.status}`);
     }
     return body.data;
   }
@@ -96,10 +99,33 @@ export class LinearClient implements LinearApi {
   }
 
   async createActivity(agentSessionId: string, content: ActivityContent, opts: ActivityOpts = {}): Promise<void> {
-    await this.graphql(
-      "mutation($input: AgentActivityCreateInput!) { agentActivityCreate(input: $input) { success } }",
+    const { agentActivityCreate } = await this.graphql<{
+      agentActivityCreate: { success: boolean; agentActivity?: { id: string } };
+    }>(
+      "mutation($input: AgentActivityCreateInput!) { agentActivityCreate(input: $input) { success agentActivity { id } } }",
       { input: { agentSessionId, content, ...opts } },
     );
+    if (agentActivityCreate?.success !== true || !agentActivityCreate.agentActivity?.id ||
+        (opts.id && agentActivityCreate.agentActivity.id !== opts.id)) {
+      throw new Error("Linear did not confirm the requested activity");
+    }
+  }
+
+  async hasActivity(agentSessionId: string, appUserId: string, activityId: string): Promise<boolean> {
+    const { agentSession } = await this.graphql<{
+      agentSession: { id: string; appUser: { id: string }; activities: { nodes: { id: string }[] } };
+    }>(`query ActivityReceipt($session: String!, $filter: AgentActivityFilter!) {
+      agentSession(id: $session) {
+        id appUser { id }
+        activities(first: 1, filter: $filter, includeArchived: true) { nodes { id } }
+      }
+    }`, { session: agentSessionId, filter: { id: { eq: activityId } } });
+    const nodes = agentSession?.activities?.nodes;
+    if (agentSession?.id !== agentSessionId || agentSession.appUser?.id !== appUserId ||
+        !Array.isArray(nodes) || nodes.length > 1 || (nodes.length && nodes[0]?.id !== activityId)) {
+      throw new Error("Invalid Linear activity receipt");
+    }
+    return nodes.length === 1;
   }
 }
 
@@ -110,13 +136,19 @@ export class ActivityQueue {
   constructor(
     private readonly linear: LinearApi,
     private readonly agentSessionId: string,
-    private readonly retryDelaysMs: number[] = [2_000, 10_000, 30_000],
+    private readonly retryDelaysMs: number[] = ACTIVITY_RETRY_DELAYS_MS,
   ) {}
 
   push(content: ActivityContent, opts: { ephemeral?: boolean } = {}): Promise<void> {
     const sendOpts = { ...opts, id: randomUUID() };
-    this.tail = this.tail.then(() => this.send(content, sendOpts));
-    return this.tail;
+    return this.enqueue(() => this.send(content, sendOpts));
+  }
+
+  /** Keep recovered answers ordered with live progress and responses. */
+  enqueue(send: () => Promise<void>): Promise<void> {
+    const next = this.tail.then(send);
+    this.tail = next.catch(() => {});
+    return next;
   }
 
   flush(): Promise<void> {

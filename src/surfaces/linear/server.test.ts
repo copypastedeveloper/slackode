@@ -6,9 +6,10 @@ import { createLinearServer, listen } from "./server.js";
 
 const SECRET = "server-test-secret";
 
-async function withServer(fn: (base: string, events: unknown[]) => Promise<void>): Promise<void> {
+async function withServer(fn: (base: string, events: unknown[]) => Promise<void>,
+  admit?: (payload: Record<string, unknown>) => boolean): Promise<void> {
   const events: unknown[] = [];
-  const server = createLinearServer({ webhookSecret: SECRET, onEvent: (p) => events.push(p) });
+  const server = createLinearServer({ webhookSecret: SECRET, admit, onEvent: (p) => events.push(p) });
   await listen(server, 0, "127.0.0.1");
   try {
     await fn(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, events);
@@ -44,5 +45,23 @@ test("a signed webhook gets 200 and is handed off", async () => {
     assert.equal(res.status, 200);
     await tick();
     assert.deepEqual(events, [JSON.parse(raw)]);
+  });
+});
+
+test("only admitted events are dispatched, and a failed write returns 503 for redelivery", async () => {
+  await withServer(async (base, events) => {
+    for (const [outcome, status] of [["failed", 503], ["accepted", 200], ["duplicate", 200]]) {
+      const body = JSON.stringify({ outcome, webhookTimestamp: Date.now() });
+      const response = await fetch(base + "/webhooks/linear", {
+        method: "POST", body, headers: { "Linear-Signature": crypto.createHmac("sha256", SECRET).update(body).digest("hex") },
+      });
+      assert.equal(response.status, status);
+      await tick();
+    }
+    assert.equal(events.length, 1);
+    assert.equal((events[0] as { outcome: string }).outcome, "accepted");
+  }, payload => {
+    if (payload.outcome === "failed") throw new Error("disk full");
+    return payload.outcome === "accepted";
   });
 });

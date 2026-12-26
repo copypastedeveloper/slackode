@@ -92,6 +92,21 @@ export function getDb(): Database.Database {
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
       UNIQUE (team_id, bot_user_id, channel_id, placeholder_ts)
     )`);
+    // Keep the receipt after delivery. Only queued requests and undelivered
+    // replies need content, which uses the same protection as Slack's outbox.
+    db.exec(`CREATE TABLE IF NOT EXISTS harness_linear_events (
+      activity_id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL,
+      app_user_id TEXT NOT NULL,
+      agent_session TEXT NOT NULL,
+      event_key TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('queued','running','ready','sending','done','interrupted')),
+      payload TEXT, iv TEXT, tag TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE(organization_id, app_user_id, agent_session, event_key)
+    )`);
+    db.exec(`CREATE INDEX IF NOT EXISTS harness_linear_session ON harness_linear_events(agent_session, state)`);
     // Migrations for existing databases.
     try {
       db.exec(`ALTER TABLE sessions ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0`);

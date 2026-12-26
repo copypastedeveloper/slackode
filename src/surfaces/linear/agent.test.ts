@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { AskQuestionOpts, AskResult } from "../../opencode.js";
+import type { AskQuestionOpts, AskResult } from "../../agents/client.js";
 import { registerRun, getRun, removeRun } from "../../run-registry.js";
 import { createTurnRunner } from "../../turn-runner.js";
 import type { ActivityContent, LinearApi, LinearIdentity } from "./client.js";

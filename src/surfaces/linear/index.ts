@@ -1,4 +1,5 @@
 /** Wires the Linear agent into the running bot: API client, agent, and webhook listener. */
+import { retryWithDelays } from "../../utils/retry.js";
 import { registerSurface } from "../registry.js";
 import { runTurn, stopThread } from "../run-turn.js";
 import { LinearClient, type LinearIdentity } from "./client.js";
@@ -23,17 +24,15 @@ export async function startLinearSurface(config: LinearConfig): Promise<LinearSu
 
   let identity: Promise<LinearIdentity> | null = null;
   const getIdentity = (): Promise<LinearIdentity> => {
-    identity ??= client.identity().catch((err) => {
+    identity ??= retryWithDelays(() => client.identity(), [1_000, 3_000]).then(me => {
+      agent.resume(me);
+      return me;
+    }).catch((err) => {
       identity = null; // retry on the next call
       throw err;
     });
     return identity;
   };
-  getIdentity().then(
-    (id) => console.log(`[linear] Signed in as app user ${id.appUserId} in "${id.organizationName}"`),
-    (err) => console.error("[linear] Could not fetch the app's Linear identity:", err instanceof Error ? err.message : err),
-  );
-
   let markReady!: () => void;
   const ready = new Promise<void>((resolve) => { markReady = resolve; });
 
@@ -45,8 +44,17 @@ export async function startLinearSurface(config: LinearConfig): Promise<LinearSu
     stopThread,
   });
 
+  getIdentity().then(
+    (id) => console.log(`[linear] Signed in as app user ${id.appUserId} in "${id.organizationName}"`),
+    (err) => console.error("[linear] Could not fetch the app's Linear identity:", err instanceof Error ? err.message : err),
+  );
+
   const server = createLinearServer({
     webhookSecret: config.webhookSecret,
+    admit: payload => {
+      if (!identity) void getIdentity().catch(() => {});
+      return agent.admit(payload);
+    },
     onEvent: (payload) => { void agent.handle(payload); },
   });
   await listen(server, config.port);
