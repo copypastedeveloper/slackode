@@ -62,8 +62,8 @@ else
   echo "[dev] Pin $PIN not found at .local/bin/opencode-$PIN; using system opencode: $(command -v opencode >/dev/null 2>&1 && opencode --version || echo 'not found')"
 fi
 
-# Verify opencode is installed (slackode will spawn it).
-if ! command -v opencode >/dev/null 2>&1; then
+# Existing OpenCode threads still need the CLI, even after the default changes.
+if [ "${AGENT_RUNTIME:-opencode}" != "harness" ] && ! command -v opencode >/dev/null 2>&1; then
   echo "ERROR: opencode CLI not found in PATH. Install from https://opencode.ai" >&2
   exit 1
 fi
@@ -84,7 +84,13 @@ if [ "${PROVIDER:-}" = "amazon-bedrock" ]; then
   fi
 fi
 
-echo "[dev] Starting slackode (tsx, no npm wrapper) — it will spawn opencode itself."
+if [ "${AGENT_RUNTIME:-opencode}" = "harness" ] || [ -n "${HARNESS_SCOPES:-}${HARNESS_QA_SCOPES:-}" ]; then
+  if [ ! -x "${HARNESS_PYTHON:-$ROOT/.local/harness-venv/bin/python}" ]; then
+    echo "ERROR: install the Harness environment with npm run setup:harness, or set HARNESS_PYTHON." >&2
+    exit 1
+  fi
+fi
+echo "[dev] Starting slackode with default runtime ${AGENT_RUNTIME:-opencode}."
 echo
 # Run tsx directly (not via npm) so SIGINT propagates to node cleanly and slackode's
 # shutdown handler can run to completion before the process is killed.

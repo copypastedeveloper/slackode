@@ -6,6 +6,7 @@ services:
       - repo-cache:/app/repo
       - repos-cache:/app/repos
       - opencode-data:/home/appuser/.local/share/opencode
+      - opencode-local:/app/opencode-data
       - knowledge-cache:/app/knowledge
     environment:
       - SESSIONS_DB_PATH=/home/appuser/.local/share/opencode/sessions.db
@@ -35,4 +36,5 @@ volumes:
   repo-cache:
   repos-cache:
   opencode-data:
+  opencode-local:
   knowledge-cache:

@@ -1,9 +1,11 @@
 .local/
-node_modules/
+**/node_modules/
 .git/
 dist/
 *.log
 .env
 .DS_Store
-sessions.db
-sessions.db-*
+*.db
+*.db-*
+.harness-lance/
+**/__pycache__/
