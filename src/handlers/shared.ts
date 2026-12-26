@@ -1,12 +1,15 @@
 import type { WebClient } from "@slack/web-api";
 import { hasRole } from "../sessions.js";
-import { isRestarting } from "../opencode-server.js";
 import { getActiveCodingSession } from "../coding-session.js";
 import { getSlackContext, fetchThreadContext, fetchLinkedThreads, toConversationContext, type SlackContext } from "../utils/slack-context.js";
 import { downloadFiles, downloadTurnFiles, TEXT_MIMES, type SlackFile } from "../utils/slack-files.js";
 import { attachedFiles, rememberFiles } from "../db/session-files.js";
 import { SlackSurface } from "../surfaces/slack.js";
-import { runTurn } from "../surfaces/run-turn.js";
+import { postQuestionPlaceholder } from "../surfaces/slack-delivery.js";
+import { slackIdentity, slackThreadKey, UnresolvedSlackThread } from "../db/slack-threads.js";
+import { triggerKeys } from "../agents/dispatch.js";
+import { claimAgentEvent } from "../db/agent-events.js";
+import { runTurn, turnRestarting } from "../surfaces/run-turn.js";
 import { handleConfigCommand } from "./config-commands.js";
 import { handleToolCommand, advanceToolAdd } from "./tool-commands.js";
 import { handleRepoCommand } from "./repo-commands.js";
@@ -42,8 +45,10 @@ export interface IncomingOpts {
   userId: string;
   threadTs: string;
   eventTs: string;
+  eventId?: string;
   isThread: boolean;
   botUserId?: string;
+  teamId?: string;
   client: WebClient;
 }
 
@@ -53,6 +58,15 @@ export interface IncomingOpts {
  * file downloads, agent resolution, and Q&A via handleQuestion.
  */
 export async function processIncoming(opts: IncomingOpts): Promise<void> {
+  const identity = await slackIdentity(opts.client, opts.teamId, opts.botUserId);
+  const { eventKey } = triggerKeys(identity.botUserId, {
+    workspace: identity.teamId, source: "slack", scope: opts.channelId, principal: opts.userId,
+  }, { kind: "message", id: opts.eventId ?? opts.eventTs, thread: opts.threadTs, text: opts.text });
+  // The envelope ID identifies retries. The message timestamp also catches a
+  // second envelope for the same message, including attachment-only turns.
+  const messageKey = slackThreadKey({ ...identity, channel: opts.channelId, threadTs: opts.eventTs });
+  if (!claimAgentEvent(eventKey, messageKey)) return;
+  opts = { ...opts, ...identity };
   const {
     text: question, files: eventFiles, channelId, channelType,
     userId, threadTs, eventTs, isThread, botUserId, client,
@@ -69,6 +83,20 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
         text: "It looks like you mentioned me but didn't ask a question. How can I help?",
       });
     }
+    return;
+  }
+
+  // A tool command may post its own response and return null. Always finish
+  // routing here, even if a credential was submitted with a file or a newline.
+  if (/^tool\s+/i.test(question)) {
+    if (!/^tool\s+list$/i.test(question) && !hasRole(userId, "admin")) {
+      await denyAccess(client, channelId, userId, threadTs, "admin");
+      return;
+    }
+    const text = hasFiles || /[\r\n]/.test(question)
+      ? "Send tool commands on one line without attachments."
+      : await handleToolCommand(question, channelId, userId, threadTs, client);
+    if (text) await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text });
     return;
   }
 
@@ -109,19 +137,6 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
     const statsReply = handleStatsCommand(question, channelId);
     if (statsReply) {
       await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: statsReply });
-      return;
-    }
-
-    // ── Admin-only: tool commands (except "tool list") ──
-    if (/^tool\s+/i.test(question) && !/^tool\s+list$/i.test(question)) {
-      if (!hasRole(userId, "admin")) {
-        await denyAccess(client, channelId, userId, threadTs, "admin");
-        return;
-      }
-    }
-    const toolReply = await handleToolCommand(question, channelId, userId, threadTs, client);
-    if (toolReply) {
-      await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: toolReply });
       return;
     }
 
@@ -185,11 +200,16 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
       return;
     }
 
-    // ── Scheduled jobs (developer-only for mutations, list/show open) ──
+    // Keep job prompts and run errors out of shared threads.
     if (/^schedule\b/i.test(question)) {
       const scheduleReply = await handleScheduleCommand(question, channelId, userId, client);
       if (scheduleReply) {
-        await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: scheduleReply });
+        const reply = { channel: channelId, thread_ts: threadTs, text: scheduleReply };
+        if (channelType !== "dm" && /^schedule\s+show\b/i.test(question)) {
+          await client.chat.postEphemeral({ ...reply, user: userId });
+        } else {
+          await client.chat.postMessage(reply);
+        }
         return;
       }
     }
@@ -211,7 +231,7 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
   // ── Coding session routing (developer+ only) ──
   // 1. Check if this thread has an active coding session
   const existingCodingSession = getActiveCodingSession(threadTs);
-  if (existingCodingSession) {
+  if (existingCodingSession?.channelId === channelId) {
     if (!hasRole(userId, "developer")) {
       await denyAccess(client, channelId, userId, threadTs, "developer");
       return;
@@ -275,12 +295,9 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
   }
 
   // ── Post placeholder ──
-  const placeholder = await client.chat.postMessage({
-    channel: channelId,
-    thread_ts: threadTs,
-    text: "_Looking into this..._",
-  });
-  const placeholderTs = placeholder.ts!;
+  const placeholder = await postQuestionPlaceholder(client, { ...identity, channel: channelId, threadTs });
+  if (!placeholder) return;
+  const placeholderTs = placeholder.ts;
 
   try {
     // ── Thread context + thread files ──
@@ -296,9 +313,12 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
 
     await handleQuestion({
       client,
+      teamId: opts.teamId,
+      botUserId,
       channel: channelId,
       threadTs,
       placeholderTs,
+      finishQuestion: placeholder.finish,
       question,
       slackCtx,
       threadContext,
@@ -306,6 +326,12 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
       threadFiles,
     });
   } catch (error) {
+    placeholder.finish();
+    if (error instanceof UnresolvedSlackThread) {
+      await client.chat.update({ channel: channelId, ts: placeholderTs,
+        text: "_I couldn't verify this thread's saved history. I kept it intact. Ask an admin to check the Slack installation and channel mapping._" });
+      return;
+    }
     if (error instanceof NoUsableFiles) {
       await client.chat.update({
         channel: channelId,
@@ -335,9 +361,12 @@ class NoUsableFiles extends Error {}
 
 export interface HandleQuestionOpts {
   client: WebClient;
+  teamId?: string;
+  botUserId?: string;
   channel: string;
   threadTs: string;
   placeholderTs: string;
+  finishQuestion?: () => void;
   question: string;
   slackCtx: SlackContext;
   /** Pre-fetched thread context for mid-thread @mentions. */
@@ -349,10 +378,12 @@ export interface HandleQuestionOpts {
 /** Slack Q&A turn for mentions and DMs: builds the prompt context and hands off to the turn runner. */
 export async function handleQuestion(opts: HandleQuestionOpts): Promise<void> {
   const { client, channel, threadTs, placeholderTs, question, slackCtx, threadContext, eventFiles, threadFiles } = opts;
-  const surface = new SlackSurface({ client, channel, threadTs, placeholderTs, userId: slackCtx.userId });
+  const surface = new SlackSurface({ client, channel, threadTs, placeholderTs, userId: slackCtx.userId,
+    finishQuestion: opts.finishQuestion,
+    ...await slackIdentity(client, opts.teamId, opts.botUserId) });
 
   // Skip the Slack lookups below when the turn can't start anyway.
-  if (isRestarting()) {
+  if (turnRestarting(surface.threadKey, channel)) {
     await surface.restarting();
     return;
   }
@@ -360,7 +391,7 @@ export async function handleQuestion(opts: HandleQuestionOpts): Promise<void> {
   // Resolve any Slack thread links in the question text
   let linkedThreadContext: string | undefined;
   try {
-    linkedThreadContext = await fetchLinkedThreads(client, question) || undefined;
+    linkedThreadContext = await fetchLinkedThreads(client, question, slackCtx, opts.botUserId);
   } catch (err) {
     console.warn("[linked-threads] Failed to fetch linked threads:", err);
   }
@@ -370,13 +401,13 @@ export async function handleQuestion(opts: HandleQuestionOpts): Promise<void> {
     // threadTs is surfaced so scheduler tools can tag jobs with their origin thread.
     context: toConversationContext({ ...slackCtx, threadTs, threadContext, linkedThreadContext }),
     prepareAttachments: async (sessionId) => {
-      const attached = threadFiles.length ? attachedFiles("qa", threadTs, sessionId) : undefined;
+      const attached = threadFiles.length ? attachedFiles("qa", surface.threadKey, sessionId) : undefined;
       const { files, keys, reused } = await downloadTurnFiles(client, eventFiles, threadFiles, attached);
       if (!question && !files.length && !reused && !threadContext) throw new NoUsableFiles();
       return {
         files,
         question: question || (files.length || reused ? "What is in this file?" : "Can you help with this?"),
-        onSuccess: () => rememberFiles("qa", threadTs, sessionId, keys),
+        onSuccess: () => rememberFiles("qa", surface.threadKey, sessionId, keys),
       };
     },
   });

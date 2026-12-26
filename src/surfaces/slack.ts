@@ -5,26 +5,29 @@
  */
 import type { WebClient } from "@slack/web-api";
 import type { KnownBlock } from "@slack/types";
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import { Action, TURN_SLOW_CHECK_MS } from "../constants.js";
-import { askForShorterResponse } from "../opencode.js";
+import { askForShorterResponse, type AskQuestionOpts } from "../agents/client.js";
 import { getRun } from "../run-registry.js";
 import { listJobs, getJobById, reassignJobOwner } from "../db/jobs.js";
 import { runJob } from "../job-runner.js";
+import { isHarness } from "../agents/runtime.js";
+import { slackThreadKey, type SlackThread } from "../db/slack-threads.js";
 import { createProgressUpdater } from "../utils/progress.js";
-import { formatResponse } from "../utils/formatting.js";
+import { formatResponse, plainSlackParts } from "../utils/formatting.js";
+import { stageSlackReply, deliverSlackReply, discardSlackReply, messageTooLong } from "./slack-delivery.js";
 import type { Surface } from "./types.js";
 
-export interface SlackSurfaceOpts {
+export interface SlackSurfaceOpts extends SlackThread {
   client: WebClient;
-  channel: string;
-  threadTs: string;
   placeholderTs: string;
+  /** Hand the placeholder to final delivery or retire it before a terminal edit. */
+  finishQuestion?: () => void;
   /** The requester; scheduled jobs created during the turn are reassigned to them. */
   userId?: string;
 }
 
 export class SlackSurface implements Surface {
+  private pendingId?: string;
   readonly kind = "slack";
   readonly threadKey: string;
   readonly scopeId: string;
@@ -36,15 +39,15 @@ export class SlackSurface implements Surface {
   private jobIdsBefore = new Set<string>();
 
   constructor(private readonly opts: SlackSurfaceOpts) {
-    // Session mappings are keyed by bare thread ts (pre-dates other surfaces).
-    this.threadKey = opts.threadTs;
+    this.threadKey = slackThreadKey(opts);
     this.scopeId = opts.channel;
     // The Stop / Keep going buttons carry this value back to src/index.ts.
-    this.runKey = `${opts.channel}:${opts.placeholderTs}`;
+    this.runKey = slackThreadKey({ ...opts, threadTs: opts.placeholderTs });
     this.progressUpdater = createProgressUpdater(opts.client, opts.channel, opts.placeholderTs);
   }
 
   async restarting(): Promise<void> {
+    this.opts.finishQuestion?.();
     await this.updatePlaceholder("_I'm reconfiguring right now. Please try again in a few seconds._");
   }
 
@@ -64,29 +67,50 @@ export class SlackSurface implements Surface {
   }
 
   async end(): Promise<void> {
-    this.progressUpdater.stop();
     clearTimeout(this.slowCheckTimer);
+    await this.progressUpdater.stop();
     if (this.slowCheckTs) {
       await this.opts.client.chat.delete({ channel: this.opts.channel, ts: this.slowCheckTs }).catch(() => {});
     }
   }
 
   async stopped(): Promise<void> {
-    this.progressUpdater.stop();
+    this.opts.finishQuestion?.();
+    if (this.pendingId) discardSlackReply(this.pendingId);
+    await this.progressUpdater.stop();
     await this.updatePlaceholder("_Stopped at your request._");
+  }
+
+  private render(markdown: string, capped: boolean) {
+    return capped
+      ? `:warning: _I hit my time limit before finishing the research, so this is my best answer from what I gathered — it may be incomplete._\n\n${markdown}`
+      : markdown;
+  }
+
+  stageReply(markdown: string, { sessionId, capped }: { sessionId: string; capped: boolean }): void {
+    const { teamId, botUserId, channel, threadTs, placeholderTs } = this.opts;
+    this.pendingId = stageSlackReply({ teamId, botUserId, channel, threadTs, placeholderTs, sessionId },
+      this.render(markdown, capped));
+    this.opts.finishQuestion?.();
   }
 
   async reply(markdown: string, { sessionId, capped }: { sessionId: string; capped: boolean }): Promise<void> {
     const { client, channel, threadTs, placeholderTs, userId } = this.opts;
-    const rawMarkdown = capped
-      ? `:warning: _I hit my time limit before finishing the research, so this is my best answer from what I gathered — it may be incomplete._\n\n${markdown}`
-      : markdown;
-    await safePostResponse({ client, channel, threadTs, placeholderTs, rawMarkdown, sessionId });
+    const analytics = userId ? { userId, channelId: channel, threadKey: this.threadKey } : undefined;
+    if (this.pendingId) {
+      await deliverSlackReply(client, this.pendingId, replace => askForShorterResponse({
+        sessionId, analytics, onCommit: answer => replace(this.render(answer.text.trim(), capped)),
+      }));
+    } else {
+      this.opts.finishQuestion?.();
+      const rawMarkdown = this.render(markdown, capped);
+      await safePostResponse({ client, channel, threadTs, placeholderTs, rawMarkdown, qa: { sessionId, analytics } });
+    }
 
     // If the agent scheduled a job this session, its owner (created_by) was
     // model-supplied and may be wrong. Correct it to the real requester and fire
     // the deferred review run so the confirmation DM reaches the right person.
-    await reconcilePendingJobOwnership(this.jobIdsBefore, userId, threadTs, client);
+    if (!isHarness(sessionId)) await reconcilePendingJobOwnership(this.jobIdsBefore, userId, threadTs, client);
   }
 
   private async updatePlaceholder(text: string): Promise<void> {
@@ -148,11 +172,11 @@ async function reconcilePendingJobOwnership(
   let pending;
   try {
     pending = listJobs().filter((j) => {
-      if (!j.owner_pending) return false;
+      if (!j.owner_pending || before.has(j.id)) return false;
       // Thread-tagged jobs: claim only our own thread's, ignore other threads'.
       if (j.thread_ts) return j.thread_ts === threadTs;
       // Untagged (model omitted Thread ID): fall back to the session window.
-      return !before.has(j.id);
+      return true;
     });
   } catch (err) {
     console.error("[jobs] ownership reconcile: listJobs failed:", err);
@@ -165,7 +189,7 @@ async function reconcilePendingJobOwnership(
       }
       reassignJobOwner(job.id, userId);
       const fresh = getJobById(job.id);
-      if (fresh) {
+      if (fresh?.enabled) {
         // Fire-and-forget: the review run spawns its own session and DMs the owner.
         runJob(fresh, client).catch((err) =>
           console.error(`[jobs] deferred review run for ${fresh.name} failed:`, err),
@@ -185,71 +209,40 @@ export interface SafePostOpts {
   threadTs: string;
   placeholderTs: string;
   rawMarkdown: string;
-  /** Session ID to retry with the same agent if msg_too_long. */
-  sessionId?: string;
-  /** Custom OpenCode client (for coding sessions). */
-  customClient?: OpencodeClient;
-  /** Custom base URL (for coding sessions). */
-  customBaseUrl?: string;
-  /** Append action buttons to the last message. */
+  /** Only Q&A can be summarized. Reviewers must see the entire coding plan. */
+  qa?: Pick<AskQuestionOpts, "sessionId" | "analytics">;
   actionButtons?: KnownBlock;
 }
 
 export async function safePostResponse(opts: SafePostOpts): Promise<void> {
-  const { client, channel, threadTs, placeholderTs, rawMarkdown, sessionId, customClient, customBaseUrl, actionButtons } = opts;
+  const { client, channel, threadTs, placeholderTs, rawMarkdown, actionButtons } = opts;
+  let messages = formatResponse(rawMarkdown);
+  if (actionButtons) {
+    const last = messages.at(-1)!;
+    if (last.blocks.length >= 50) messages.push({ text: "", blocks: [actionButtons] });
+    else last.blocks.push(actionButtons);
+  }
 
-  const tryPost = async (markdown: string) => {
-    const messages = formatResponse(markdown);
-    if (actionButtons) {
-      const last = messages[messages.length - 1];
-      if (last.blocks.length >= 50) {
-        // Last message is full — append buttons as a separate message
-        messages.push({ text: "", blocks: [actionButtons] });
+  let qa = opts.qa;
+  let original = rawMarkdown;
+  for (let i = 0; i < messages.length; i++) {
+    const part = messages[i];
+    try {
+      if (i === 0) await client.chat.update({ ...part, channel, ts: placeholderTs });
+      else await client.chat.postMessage({ ...part, channel, thread_ts: threadTs });
+    } catch (err) {
+      if (!messageTooLong(err)) throw err;
+      const shorter = i === 0 && qa ? await askForShorterResponse(qa) : undefined;
+      qa = undefined;
+      if (shorter) {
+        original = shorter;
+        messages = formatResponse(shorter);
       } else {
-        last.blocks.push(actionButtons);
+        // Parts already posted must stay in place, including the first update.
+        const replacement = plainSlackParts(part, messages.length === 1 ? original : undefined);
+        messages.splice(i, 1, ...replacement);
       }
-    }
-    const first = messages[0];
-    await client.chat.update({
-      channel,
-      ts: placeholderTs,
-      text: first.text,
-      ...(first.blocks && { blocks: first.blocks }),
-    });
-    for (let i = 1; i < messages.length; i++) {
-      const msg = messages[i];
-      await client.chat.postMessage({
-        channel,
-        thread_ts: threadTs,
-        text: msg.text,
-        ...(msg.blocks && { blocks: msg.blocks }),
-      });
-    }
-  };
-
-  try {
-    await tryPost(rawMarkdown);
-  } catch (err) {
-    const isSlackError = err instanceof Error && err.message.includes("msg_too_long");
-    if (!isSlackError) throw err;
-
-    console.warn("[slack] msg_too_long — asking agent to shorten");
-    await client.chat.update({
-      channel,
-      ts: placeholderTs,
-      text: "_Response was too long — asking for a shorter version..._",
-    });
-
-    if (sessionId) {
-      const shorter = await askForShorterResponse({ sessionId, customClient, customBaseUrl });
-      await tryPost(shorter);
-    } else {
-      // No session to retry with — hard fallback
-      await client.chat.update({
-        channel,
-        ts: placeholderTs,
-        text: "(Response too long for Slack. Please try asking a more specific question.)",
-      });
+      i--;
     }
   }
 }

@@ -10,6 +10,31 @@ const MAX_BLOCKS_PER_MESSAGE = 50;
 export interface SlackMessagePayload {
   text: string;
   blocks: KnownBlock[];
+  mrkdwn?: false;
+}
+
+/** Slack can reject a rendered table or rich block even after normal splitting.
+ * Retry only the rejected part. Keep approval buttons after the entire text. */
+export function plainSlackParts(part: SlackMessagePayload, original?: string): SlackMessagePayload[] {
+  if (part.mrkdwn === false) throw new Error("Slack rejected the plain text fallback");
+  const content = part.blocks.filter(block => block.type !== "actions");
+  const actions = part.blocks.filter(block => block.type === "actions");
+  const text = original ?? (content.length ? blocksToPlainText(content as never[]) : part.text);
+  if (!text.trim()) throw new Error("Empty Slack fallback");
+  const parts: SlackMessagePayload[] = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + 2800, text.length);
+    if (end < text.length) {
+      const line = text.lastIndexOf("\n", end - 1);
+      if (line > start + 1400) end = line + 1;
+      else if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+    }
+    const chunk = text.slice(start, end);
+    parts.push({ text: chunk, mrkdwn: false, blocks: [{ type: "section", text: { type: "plain_text", text: chunk } }] });
+    start = end;
+  }
+  parts.at(-1)!.blocks.push(...actions);
+  return parts;
 }
 
 /**

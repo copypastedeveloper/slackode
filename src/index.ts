@@ -1,6 +1,8 @@
 import bolt from "@slack/bolt";
 const { App } = bolt;
-import { initOpencode, abortSessionServerSide } from "./opencode.js";
+import { initOpencode } from "./opencode.js";
+import { abortSessionServerSide } from "./agents/client.js";
+import { matchesSlackControl, slackIdentity } from "./db/slack-threads.js";
 import { getRun, stopRun } from "./run-registry.js";
 import { closeDb, seedToolsFromFile, bootstrapAdmins, hasRole } from "./sessions.js";
 import { writeOpencodeConfig } from "./opencode-config.js";
@@ -113,13 +115,14 @@ function registerProbationAction(actionId: string, handle: (runId: string) => Pr
   });
 }
 // Long-running Q&A turn controls ("still working — keep going?").
-// Value = run key (channel:placeholderTs) into the in-memory run registry.
-app.action(Action.RUN_STOP, async ({ action, ack, body, client }) => {
+// Value identifies the installation, channel and placeholder in the run registry.
+app.action(Action.RUN_STOP, async ({ action, ack, body, client, context }) => {
   await ack();
   const runKey = (action as { value: string }).value;
   const channel = (body as { channel?: { id: string } }).channel?.id;
   const messageTs = (body as { message?: { ts: string } }).message?.ts;
-  const run = stopRun(runKey, (sessionId) => abortSessionServerSide(sessionId));
+  if (!matchesSlackControl(runKey, channel, await slackIdentity(client, context.teamId, context.botUserId))) return;
+  const run = stopRun(runKey, abortSessionServerSide);
   if (!run) {
     if (channel && messageTs) {
       await client.chat.update({ channel, ts: messageTs, text: "_That run already finished._", blocks: [] }).catch(() => {});
@@ -132,11 +135,12 @@ app.action(Action.RUN_STOP, async ({ action, ack, body, client }) => {
   }
 });
 
-app.action(Action.RUN_KEEP_WAITING, async ({ action, ack, body, client }) => {
+app.action(Action.RUN_KEEP_WAITING, async ({ action, ack, body, client, context }) => {
   await ack();
   const runKey = (action as { value: string }).value;
   const channel = (body as { channel?: { id: string } }).channel?.id;
   const messageTs = (body as { message?: { ts: string } }).message?.ts;
+  if (!matchesSlackControl(runKey, channel, await slackIdentity(client, context.teamId, context.botUserId))) return;
   const run = getRun(runKey);
   if (!run) {
     if (channel && messageTs) {

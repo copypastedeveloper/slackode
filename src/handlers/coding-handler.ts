@@ -231,7 +231,7 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
 
     // Resolve linked threads
     try {
-      const linked = await fetchLinkedThreads(client, question);
+      const linked = await fetchLinkedThreads(client, question, slackCtx, botUserId);
       if (linked) slackCtx.linkedThreadContext = linked;
     } catch {
       // Non-fatal
@@ -266,13 +266,9 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
     const isPlanning = stillActive.status === SessionStatus.PLANNING;
     const buttons = isPlanning ? codingPlanButtons(threadTs) : codingPRButtons(threadTs);
 
-    const serverUrl = `http://${HOSTNAME}:${stillActive.port}`;
     await safePostResponse({
       client, channel: channelId, threadTs, placeholderTs,
       rawMarkdown: result.text,
-      sessionId: stillActive.opencodeSessionId ?? undefined,
-      customClient: stillActive.client,
-      customBaseUrl: serverUrl,
       actionButtons: buttons,
     });
 
@@ -459,13 +455,9 @@ export async function handleApprove(
       return;
     }
 
-    const serverUrl = `http://${HOSTNAME}:${stillActive.port}`;
     await safePostResponse({
       client, channel: channelId, threadTs, placeholderTs: placeholder.ts!,
       rawMarkdown: result.text,
-      sessionId: stillActive.opencodeSessionId ?? undefined,
-      customClient: stillActive.client,
-      customBaseUrl: serverUrl,
       actionButtons: codingPRButtons(threadTs),
     });
   } catch (error) {

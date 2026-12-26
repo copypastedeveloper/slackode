@@ -2,6 +2,21 @@ import type { WebClient } from "@slack/web-api";
 import type { SlackFile } from "./slack-files.js";
 import type { ConversationContext, SurfaceTraits } from "../conversation-context.js";
 
+/** Slack appends its MCP attribution block to the plain text too. Strip only
+ * the matching footer so an exact command such as "status" stays a command. */
+export function slackQuestion(event: { type: string; text?: string; blocks?: unknown }, botUserId?: string): string {
+  let text = event.text?.trim() ?? "";
+  const footer = Array.isArray(event.blocks) ? event.blocks.at(-1) : undefined;
+  if (footer?.type === "context" && footer.block_id === "mcp_attribution_footer" && footer.elements?.length === 1) {
+    const element = footer.elements[0];
+    const suffix = /(?:^|\s)(\*Sent using\* <@[A-Z0-9]+>)$/.exec(text);
+    if (suffix && element?.type === "mrkdwn" && element.text === suffix[1]) {
+      text = text.slice(0, suffix.index).trimEnd();
+    }
+  }
+  return botUserId ? text.replace(new RegExp(`<@${botUserId}>\\s*`, "g"), "").trim() : text;
+}
+
 export interface SlackContext {
   userId: string;
   userName: string;
@@ -27,6 +42,26 @@ export const SLACK_SURFACE: SurfaceTraits = {
     "Tables render as native Slack tables only when standalone: blank line before and after, never inside a list item or code fence.",
   ],
 };
+
+/** Check the named person, not the bot's own is_member flag. Never infer access from a pasted ID. */
+export async function isConversationMember(client: WebClient, channel: string, userId: string): Promise<boolean> {
+  if (!channel || !userId) return false;
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  try {
+    do {
+      const page = await client.conversations.members({ channel, limit: 200, cursor });
+      if (!page.ok || !Array.isArray(page.members)) return false;
+      if (page.members.includes(userId)) return true;
+      cursor = page.response_metadata?.next_cursor;
+      if (!cursor || seen.has(cursor)) return false;
+      seen.add(cursor);
+    } while (cursor);
+  } catch {
+    console.warn("[slack] Could not verify conversation membership");
+  }
+  return false;
+}
 
 /** Map Slack's user/channel/thread details into the surface-neutral prompt context. */
 export function toConversationContext(ctx: SlackContext): ConversationContext {
@@ -114,6 +149,18 @@ export interface ThreadContextResult {
   files: SlackFile[];
 }
 
+/** Only a thread lookup needs the message registry. Filter before collecting text or files. */
+async function contextMessages<T extends { ts?: string; text?: string }>(channel: string, messages: T[]) {
+  const { setupMessageIds } = await import("../db/slack-threads.js");
+  const hidden = setupMessageIds(channel, messages.flatMap(m => m.ts ? [m.ts] : []));
+  return messages.filter(msg => {
+    if (msg.ts && hidden.has(msg.ts)) return false;
+    // Older messages and linked threads may mention a different bot.
+    const text = msg.text?.replace(/<@[A-Z0-9]+>\s*/gi, "").trimStart() ?? "";
+    return !/^(?:tool\s+(?:set-key|set-client|auth-code)|github\s+connect)\b/i.test(text);
+  });
+}
+
 /**
  * Fetch the preceding messages in a Slack thread and format them as context.
  * Includes bot messages (labeled as "Bot") and excludes only the current
@@ -135,7 +182,7 @@ export async function fetchThreadContext(
       limit: 50,  // reasonable cap
     });
 
-    const messages = result.messages ?? [];
+    const messages = await contextMessages(channelId, result.messages ?? []);
 
     // Build a user ID -> display name cache from the thread
     const userNames = new Map<string, string>();
@@ -268,6 +315,7 @@ const MAX_LINKED_THREAD_CHARS = 3000;
 export async function fetchLinkedThreads(
   client: WebClient,
   text: string,
+  audience: Pick<SlackContext, "channelId" | "channelType" | "userId">,
   botUserId?: string,
 ): Promise<string | undefined> {
   const links = parseSlackLinks(text);
@@ -279,6 +327,13 @@ export async function fetchLinkedThreads(
 
   for (const link of toFetch) {
     try {
+      // The bot may belong to conversations the audience can't read. In a
+      // shared thread only expand links from that conversation. In a 1:1 DM
+      // the requester is the sole recipient, so check their source membership.
+      if (link.channelId !== audience.channelId &&
+          (audience.channelType !== "dm" || !await isConversationMember(client, link.channelId, audience.userId))) {
+        continue;
+      }
       // First, try to get the message itself to determine if it's a thread parent
       const result = await client.conversations.replies({
         channel: link.channelId,
@@ -286,7 +341,7 @@ export async function fetchLinkedThreads(
         limit: 50,
       });
 
-      const messages = result.messages ?? [];
+      const messages = await contextMessages(link.channelId, result.messages ?? []);
       if (messages.length === 0) continue;
 
       // Resolve channel name for context

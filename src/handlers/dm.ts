@@ -1,22 +1,22 @@
 import type { AllMiddlewareArgs, SlackEventMiddlewareArgs } from "@slack/bolt";
 import type { SlackFile } from "../utils/slack-files.js";
+import { slackQuestion } from "../utils/slack-context.js";
 import { processIncoming } from "./shared.js";
 
 type MessageArgs = SlackEventMiddlewareArgs<"message"> & AllMiddlewareArgs;
 
-export async function handleDm({ event, client, context }: MessageArgs): Promise<void> {
+export async function handleDm({ event, body, client, context }: MessageArgs): Promise<void> {
   if (event.channel_type !== "im") return;
   if ("subtype" in event && event.subtype === "bot_message") return;
   if ("bot_id" in event) return;
 
-  const rawText = "text" in event ? event.text ?? "" : "";
   const eventFiles: SlackFile[] =
     "files" in event && Array.isArray((event as unknown as { files?: unknown[] }).files)
       ? ((event as unknown as { files: SlackFile[] }).files)
       : [];
 
   const botUserId = context.botUserId;
-  const question = rawText.replace(new RegExp(`<@${botUserId}>\\s*`, "g"), "").trim();
+  const question = slackQuestion(event, botUserId);
 
   const userId = "user" in event ? event.user : undefined;
   if (!userId) return;
@@ -34,8 +34,10 @@ export async function handleDm({ event, client, context }: MessageArgs): Promise
     userId,
     threadTs,
     eventTs: event.ts,
+    eventId: body.event_id,
     isThread,
     botUserId,
+    teamId: context.teamId,
     client,
   });
 }
