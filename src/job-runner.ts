@@ -1,19 +1,25 @@
-import { mkdirSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, rmSync, existsSync, realpathSync, statSync } from "node:fs";
+import { sep } from "node:path";
 import type { WebClient } from "@slack/web-api";
 import { getEffectiveTools, resolveJobAgent } from "./sessions.js";
 import { createSession } from "./opencode.js";
 import { askQuestion, abortSessionServerSide } from "./agents/client.js";
 import { formatResponse } from "./utils/formatting.js";
+import { isConversationMember } from "./utils/slack-context.js";
+import { forDelivery } from "./surfaces/slack-delivery.js";
 import { Action } from "./constants.js";
+import { runtimeFor, newHarnessSession } from "./agents/runtime.js";
+import { resolveRepoForChannel } from "./repo-manager.js";
 import {
   type JobRow,
   startRun, finishRun, recordJobOutcome, decrementProbation, getLastSnapshot,
-  getRun, getJobById, setJobEnabled,
+  claimJobReview, pendingJobReview, getJobById, type ReviewAction, type JobRunRow,
   type RunStatus,
 } from "./db/jobs.js";
 
 const JOB_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MS) || 15 * 60 * 1000;
 const SCRATCH_BASE = "/tmp/jobs";
+export const JOB_ACCESS_ERROR = "I couldn't verify that the job owner belongs to the destination conversation. Check membership and the bot's read permissions.";
 
 export interface RunOutcome {
   status: RunStatus;
@@ -27,18 +33,36 @@ export interface RunOutcome {
  * a DM to the owner.
  */
 export async function runJob(job: JobRow, client: WebClient, opts: { manual?: boolean } = {}): Promise<RunOutcome> {
-  const runId = startRun(job.id);
+  if (job.owner_pending || getJobById(job.id)?.revision !== job.revision) return { status: "skipped" };
+  const probation = job.probation_remaining > 0 && !opts.manual;
+  const runId = startRun(job.id, probation ? job.revision : undefined);
   const scratchDir = `${SCRATCH_BASE}/${runId}`;
   console.log(`[jobs] run ${runId} start: ${job.name}${opts.manual ? " (manual)" : ""}`);
 
+  // The target controls repository and MCP access, even when the output goes
+  // to a review DM. Recheck both membership and the job after each long wait.
+  async function stillAuthorized() {
+    const member = await isConversationMember(client, job.channel_id, job.created_by);
+    if (getJobById(job.id)?.revision !== job.revision) {
+      finishRun(runId, "skipped");
+      return false;
+    }
+    if (!member) throw new Error(JOB_ACCESS_ERROR);
+    return true;
+  }
+
   try {
-    mkdirSync(scratchDir, { recursive: true });
+    if (!await stillAuthorized()) return { status: "skipped" };
+    mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
 
     // No directory override: sessions against a fresh non-git dir hang opencode
     // (observed on 1.15.13). The session runs from the repo checkout like all
     // others; the prompt directs file output to the scratch dir, which the job
     // agent's external_directory permission covers.
-    const sessionId = await createSession(`job: ${job.name}`);
+    const harness = runtimeFor(job.channel_id) === "harness";
+    const sessionId = harness
+      ? newHarnessSession("job", job.channel_id, runId)
+      : await createSession(`job: ${job.name}`);
     const prevSnapshot = getLastSnapshot(job.id);
 
     const question = buildRunPrompt(job, scratchDir, prevSnapshot);
@@ -57,9 +81,12 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
       const agent = resolveJobAgent(getEffectiveTools("slack", job.channel_id));
       const result = await askQuestion({
         sessionId,
+        mode: "job",
         question,
         isNewSession: true,
         agent,
+        ...(harness ? { repo: resolveRepoForChannel(job.channel_id), scratchDir,
+          budget: { deadlineAt: Date.now() + JOB_TIMEOUT_MS } } : {}),
         abortSignal: controller.signal,
         analytics: {
           userId: `job::${job.name}`,
@@ -75,6 +102,8 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
       clearTimeout(timeout);
     }
 
+    // An edit, pause or deletion during inference supersedes this output.
+    if (!await stillAuthorized()) return { status: "skipped" };
     const { post, snapshotJson, uploads, noPost } = parseRunOutput(text);
 
     // Watchers may decide there's nothing worth saying — that's success, not failure.
@@ -83,11 +112,11 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
         throw new Error("Job declined to post (NO_POST) but is not a watcher.");
       }
       finishRun(runId, "quiet", { snapshotJson });
-      recordJobOutcome(job.id, "quiet");
+      recordJobOutcome(job, "quiet");
       console.log(`[jobs] run ${runId} quiet: ${job.name}`);
       // During review, a quiet run would leave the owner waiting on a DM that
       // never comes — surface it with the same approval buttons.
-      if (job.probation_remaining > 0 && !opts.manual) {
+      if (probation) {
         const dm = await openOwnerDm(client, job.created_by);
         await client.chat.postMessage({
           channel: dm,
@@ -115,7 +144,6 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
       throw new Error("Job produced no postable output.");
     }
 
-    const probation = job.probation_remaining > 0 && !opts.manual;
     const target = probation ? await openOwnerDm(client, job.created_by) : job.channel_id;
     const threadTs = probation ? undefined : job.thread_ts ?? undefined;
 
@@ -129,13 +157,18 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
       parentTs = header.ts;
     }
 
-    parentTs = await postFormatted(client, target, post, probation ? parentTs : threadTs) ?? parentTs;
+    parentTs = await postFormatted(forDelivery(client), target, post, probation ? parentTs : threadTs) ?? parentTs;
 
     // Uploads are best-effort: a missing file or Slack scope must not kill the
     // run — the text content already posted, and the review buttons must follow.
     const uploadFileIds: string[] = [];
     let uploadFailures = 0;
     for (const filePath of uploads) {
+      if (harness && existsSync(filePath) &&
+          (!realpathSync(filePath).startsWith(realpathSync(scratchDir) + sep) || !statSync(filePath).isFile())) {
+        uploadFailures++;
+        continue;
+      }
       if (!existsSync(filePath)) {
         console.warn(`[jobs] ${job.name}: upload path does not exist, skipping: ${filePath}`);
         continue;
@@ -159,6 +192,9 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
       }).catch(() => {});
     }
 
+    // Persist the draft before making a clickable action visible.
+    finishRun(runId, "ok", { postedTs: parentTs, snapshotJson, postMarkdown: post, uploadFileIds });
+    recordJobOutcome(job, "ok");
     if (probation) {
       await client.chat.postMessage({
         channel: target,
@@ -177,8 +213,6 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
       });
     }
 
-    finishRun(runId, "ok", { postedTs: parentTs, snapshotJson, postMarkdown: post, uploadFileIds });
-    recordJobOutcome(job.id, "ok");
     console.log(`[jobs] run ${runId} ok: ${job.name}`);
     return { status: "ok" };
   } catch (err) {
@@ -189,7 +223,7 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
       : err instanceof Error ? err.message : String(err);
 
     finishRun(runId, status, { error: message });
-    recordJobOutcome(job.id, status);
+    recordJobOutcome(job, status);
     console.error(`[jobs] run ${runId} ${status}: ${job.name}:`, message);
     await notifyOwnerOfFailure(client, job, message).catch((dmErr) =>
       console.error(`[jobs] failed to DM owner for ${job.name}:`, dmErr),
@@ -283,6 +317,7 @@ async function postFormatted(
       text: payload.text,
       blocks: payload.blocks,
     });
+    if (res.ok === false || !res.ts) throw new Error("Slack did not confirm the scheduled post.");
     firstTs ??= res.ts;
   }
   return firstTs;
@@ -312,19 +347,8 @@ function extractFileIds(res: unknown): string[] {
 
 // ── Probation button actions ──
 
-/** [Approve & post]: forward the stored run content to the job's channel and count the approval. */
-export async function approveProbationRun(runId: string, client: WebClient): Promise<string> {
-  const run = getRun(runId);
-  const job = run && getJobById(run.job_id);
-  if (!run || !job) return "That run no longer exists.";
-
-  // Quiet watcher review runs have nothing to forward — approval just counts.
-  if (!run.post_markdown) {
-    decrementProbation(job.id);
-    return `:white_check_mark: Approved — \`${job.name}\` is live and will post to <#${job.channel_id}> whenever something warrants attention.`;
-  }
-
-  const parentTs = await postFormatted(client, job.channel_id, run.post_markdown, job.thread_ts ?? undefined);
+async function publishReviewedDraft(job: JobRow, run: JobRunRow, client: WebClient): Promise<void> {
+  const parentTs = await postFormatted(client, job.channel_id, run.post_markdown!, job.thread_ts ?? undefined);
 
   // Re-share uploaded files via their permalinks (the original scratch files are gone).
   const fileIds: string[] = run.upload_file_ids ? JSON.parse(run.upload_file_ids) : [];
@@ -346,46 +370,53 @@ export async function approveProbationRun(runId: string, client: WebClient): Pro
       unfurl_media: true,
     });
   }
-
-  decrementProbation(job.id);
-  const left = Math.max(job.probation_remaining - 1, 0);
-  return left > 0
-    ? `:white_check_mark: Posted to <#${job.channel_id}>. ${left} review${left === 1 ? "" : "s"} left before \`${job.name}\` goes fully live.`
-    : `:white_check_mark: Posted to <#${job.channel_id}> — \`${job.name}\` is approved and will post there directly on its schedule from now on.`;
 }
 
-/** [Approve]: count the approval and activate the job, WITHOUT publishing this draft to the channel. */
-export function approveProbationRunNoPost(runId: string): string {
-  const run = getRun(runId);
-  const job = run && getJobById(run.job_id);
-  if (!run || !job) return "That run no longer exists.";
+/** Ignore stale or repeated actions so they cannot overwrite the winning Slack message. */
+export async function reviewJobRun(
+  action: ReviewAction, runId: string, userId: string, client: WebClient,
+): Promise<string | undefined> {
+  if (action === Action.JOB_APPROVE || action === Action.JOB_POST) {
+    const pending = pendingJobReview(runId, userId);
+    if (!pending) return;
+    if (!await isConversationMember(client, pending.job.channel_id, userId)) {
+      if (!pendingJobReview(runId, userId)) return;
+      return JOB_ACCESS_ERROR;
+    }
+  }
+  const claim = claimJobReview(runId, userId, action);
+  if (!claim) return;
+  const { job, run, claimedRevision } = claim;
+  if (action === Action.JOB_PAUSE) {
+    return `:double_vertical_bar: Paused \`${job.name}\`. \`schedule resume ${job.name}\` to re-enable it.`;
+  }
+  if (action === Action.JOB_NEEDS_WORK) {
+    return (
+      `:pencil2: *What should change about \`${job.name}\`?*\n` +
+      `Reply *in this thread* describing the changes — schedule, content, formatting, target channel, anything — ` +
+      `and I'll update the job and send you a fresh run to review.`
+    );
+  }
 
-  decrementProbation(job.id);
-  const left = Math.max(job.probation_remaining - 1, 0);
-  return left > 0
-    ? `:white_check_mark: Approved \`${job.name}\` — nothing posted. ${left} review${left === 1 ? "" : "s"} left before it posts to <#${job.channel_id}> automatically on its schedule.`
-    : `:white_check_mark: Approved \`${job.name}\` — nothing posted now. It will post to <#${job.channel_id}> on its next scheduled run.`;
-}
-
-/** [Needs work]: seed a conversational edit — the user replies in-thread and the agent updates the job. */
-export function rejectProbationRun(runId: string): string {
-  const run = getRun(runId);
-  const job = run && getJobById(run.job_id);
-  if (!run || !job) return "That run no longer exists.";
-  return (
-    `:pencil2: *What should change about \`${job.name}\`?*\n` +
-    `Reply *in this thread* describing the changes — schedule, content, formatting, target channel, anything — ` +
-    `and I'll update the job and send you a fresh run to review.`
-  );
-}
-
-/** [Pause job]: stop future runs. */
-export function pauseJobFromRun(runId: string): string {
-  const run = getRun(runId);
-  const job = run && getJobById(run.job_id);
-  if (!run || !job) return "That run no longer exists.";
-  setJobEnabled(job.id, false);
-  return `:double_vertical_bar: Paused \`${job.name}\`. \`schedule resume ${job.name}\` to re-enable it.`;
+  const left = job.probation_remaining - 1;
+  const next = left > 0
+    ? `${left} more review${left === 1 ? "" : "s"} needed before automatic posting.`
+    : job.kind === "watcher"
+      ? `It will post to <#${job.channel_id}> when something warrants attention.`
+      : job.kind === "oneshot" ? "This was a one-time job." : `It will post to <#${job.channel_id}> on its schedule.`;
+  if (action === Action.JOB_APPROVE || run.status === "quiet") {
+    return `:white_check_mark: Approved \`${job.name}\`. Nothing posted now. ${next}`;
+  }
+  try {
+    await publishReviewedDraft(job, run, forDelivery(client));
+  } catch {
+    // An ambiguous transport error can follow a successful post. Never replay it.
+    return `:warning: I couldn't confirm delivery. Check <#${job.channel_id}> before trying again. This review did not activate \`${job.name}\`.`;
+  }
+  if (!decrementProbation(job.id, claimedRevision)) {
+    return `:warning: Posted the reviewed draft to <#${job.channel_id}>. The job changed during delivery, so this approval didn't apply to the new version.`;
+  }
+  return `:white_check_mark: Posted to <#${job.channel_id}> and approved \`${job.name}\`. ${next}`;
 }
 
 async function notifyOwnerOfFailure(client: WebClient, job: JobRow, message: string): Promise<void> {

@@ -6,7 +6,9 @@ import {
 } from "../db/jobs.js";
 import { parseSchedulePhrase, looksLikeCron, nextCronRun, validateCron, validateMinInterval } from "../schedule-parse.js";
 import { MAX_ACTIVE_JOBS_PER_USER, MIN_JOB_INTERVAL_MINUTES } from "../constants.js";
-import { runJob } from "../job-runner.js";
+import { JOB_ACCESS_ERROR, runJob } from "../job-runner.js";
+import { isConversationMember } from "../utils/slack-context.js";
+import { formatRuntimeCosts, formatTokensAndCost } from "./stats-commands.js";
 
 const DEFAULT_TZ = process.env.JOBS_DEFAULT_TZ || "America/Chicago";
 
@@ -61,7 +63,7 @@ export async function handleScheduleCommand(
     case "delete":
       return handleDelete(args, userId);
     case "approve":
-      return handleApprove(args, userId);
+      return handleApprove(args, userId, client);
     case "run":
       return handleRun(args, client, userId);
     default:
@@ -85,7 +87,6 @@ function checkJobCap(userId: string): string | undefined {
 
 function handleAdd(args: string, channelId: string, userId: string, kind: "cron" | "watcher"): string {
   // schedule add|watch <name> "<when>" [--tz <zone>] [--channel <#C…|…>] <prompt…>
-  const verb = kind === "watcher" ? "watch" : "add";
   const m = args.match(/^(\S+)\s+"([^"]+)"\s+([\s\S]+)$/);
   if (!m) {
     return kind === "watcher"
@@ -187,13 +188,14 @@ function handleDelete(name: string, userId: string): string {
   return `:wastebasket: Deleted \`${job.name}\` and its run history.`;
 }
 
-function handleApprove(name: string, userId: string): string {
+async function handleApprove(name: string, userId: string, client: WebClient): Promise<string> {
   const job = getJob(name.trim());
   if (!job) return unknownJob(name);
   const denied = requireOwnerOrDev(job, userId);
   if (denied) return denied;
   if (job.probation_remaining <= 0) return `\`${job.name}\` is already out of probation.`;
-  decrementProbation(job.id);
+  if (!await isConversationMember(client, job.channel_id, job.created_by)) return JOB_ACCESS_ERROR;
+  if (!decrementProbation(job.id, job.revision)) return "The job changed or is waiting for its owner. Check its current status before approving.";
   const left = job.probation_remaining - 1;
   return left > 0
     ? `:white_check_mark: Approved. ${left} probation run${left === 1 ? "" : "s"} left for \`${job.name}\`.`
@@ -205,6 +207,7 @@ function handleRun(name: string, client: WebClient, userId: string): string {
   if (!job) return unknownJob(name);
   const denied = requireOwnerOrDev(job, userId);
   if (denied) return denied;
+  if (job.owner_pending) return "Wait for job ownership to be confirmed before starting a run.";
   // Fire and forget — the runner reports its own outcome (post or failure DM).
   runJob(job, client, { manual: true }).catch((err) =>
     console.error(`[jobs] manual run of ${job.name} failed:`, err),
@@ -246,22 +249,19 @@ function renderShow(name: string, userId: string): string {
     `Owner: <@${job.created_by}> · ${job.enabled ? "enabled" : "paused"} · probation left: ${job.probation_remaining}`,
     `Next run: ${job.next_run_at ? fmtTime(job.next_run_at) : "—"}`,
     `Prompt: ${job.prompt.length > 400 ? job.prompt.slice(0, 400) + "…" : job.prompt}`,
-    renderCost(job.name),
+    renderCost(job),
     "",
     "*Recent runs*",
     ...runLines,
   ].join("\n");
 }
 
-function renderCost(name: string): string {
-  const cost = getJobCost(name);
-  if (cost.turns === 0) return "Cost: no runs recorded yet";
-  const perRun = cost.costUsd / cost.turns;
-  const fmt = (n: number) => n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
-  const dollars = cost.costUsd > 0
-    ? ` · $${cost.costUsd.toFixed(2)} total ($${perRun.toFixed(3)}/run)`
-    : " · $ n/a (provider does not report per-token cost)";
-  return `Cost: ${cost.turns} runs · ${fmt(cost.inputTokens)} in / ${fmt(cost.outputTokens)} out tokens (${fmt(cost.cacheReadTokens)} cached)${dollars}`;
+function renderCost(job: JobRow): string {
+  const usage = getJobCost(job);
+  if (!usage.totalTurns) return "No model turns recorded yet.";
+  const tokens = formatTokensAndCost(usage.totals);
+  const count = `${usage.totalTurns} model turn${usage.totalTurns === 1 ? "" : "s"}`;
+  return [tokens ? `${count} · ${tokens}` : count, formatRuntimeCosts(usage.runtimeCosts)].join("\n");
 }
 
 function unknownJob(name: string): string {

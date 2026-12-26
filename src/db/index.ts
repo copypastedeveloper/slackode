@@ -373,19 +373,21 @@ export function getDb(): Database.Database {
         last_run_at INTEGER,
         last_status TEXT,
         owner_pending INTEGER NOT NULL DEFAULT 0,
+        revision INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL DEFAULT (unixepoch()),
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at)`);
-    // owner_pending: a conversationally-created job whose owner (created_by) was
-    // filled in by the model and must be corrected to the real requester by the
-    // handler after the session. See resolveJobOwnership in handlers/shared.ts.
-    try { db.exec(`ALTER TABLE scheduled_jobs ADD COLUMN owner_pending INTEGER NOT NULL DEFAULT 0`); } catch { /* exists */ }
+    const jobColumns = db.pragma("table_info(scheduled_jobs)") as { name: string }[];
+    for (const col of ["owner_pending", "revision"]) {
+      if (!jobColumns.some(c => c.name === col)) db.exec(`ALTER TABLE scheduled_jobs ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+    }
     db.exec(`
       CREATE TABLE IF NOT EXISTS job_runs (
         id TEXT PRIMARY KEY,
         job_id TEXT NOT NULL REFERENCES scheduled_jobs(id),
+        channel_id TEXT,
         started_at INTEGER NOT NULL DEFAULT (unixepoch()),
         finished_at INTEGER,
         status TEXT NOT NULL DEFAULT 'running',
@@ -393,12 +395,16 @@ export function getDb(): Database.Database {
         posted_ts TEXT,
         snapshot_json TEXT,
         post_markdown TEXT,
+        review_revision INTEGER,
         upload_file_ids TEXT
       )
     `);
-    for (const col of ["post_markdown", "upload_file_ids"]) {
-      try { db.exec(`ALTER TABLE job_runs ADD COLUMN ${col} TEXT`); } catch { /* exists */ }
+    // A job can move. Never infer an old run's destination from today's settings.
+    const runColumns = db.pragma("table_info(job_runs)") as { name: string }[];
+    for (const col of ["post_markdown", "upload_file_ids", "channel_id"]) {
+      if (!runColumns.some(c => c.name === col)) db.exec(`ALTER TABLE job_runs ADD COLUMN ${col} TEXT`);
     }
+    if (!runColumns.some(c => c.name === "review_revision")) db.exec("ALTER TABLE job_runs ADD COLUMN review_revision INTEGER");
     db.exec(`CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs(job_id, started_at)`);
     db.exec(`
       CREATE TABLE IF NOT EXISTS turns (

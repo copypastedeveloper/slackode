@@ -4,7 +4,7 @@
  * scheduled jobs on the user's behalf ("schedule this as a weekly job",
  * "make that run Fridays instead").
  *
- * Runs as a local stdio child of opencode (same pattern as knowledge-server)
+ * Runs as a local stdio child of OpenCode or the Harness MCP broker
  * and shares the bot's SQLite DB via SESSIONS_DB_PATH. The scheduler tick in
  * the main process picks changes up on its next pass — no IPC needed.
  *
@@ -22,6 +22,8 @@ import { parseSchedulePhrase, looksLikeCron, nextCronRun, validateCron, validate
 import { MAX_ACTIVE_JOBS_PER_USER, MIN_JOB_INTERVAL_MINUTES } from "../constants.js";
 
 const DEFAULT_TZ = process.env.JOBS_DEFAULT_TZ || "America/Chicago";
+// Only the broker starts a dedicated server with caller IDs bound outside the model.
+const boundRequester = process.argv.includes("--bound-requester");
 
 const server = new McpServer({
   name: "scheduler",
@@ -100,12 +102,8 @@ server.tool(
     const nextSlot = nextCronRun(resolved.cron, tz);
     if (!nextSlot) return text("That schedule never fires.");
 
-    // The owner (created_by) is model-supplied and can be wrong when the thread
-    // contains other people's IDs. Mark it owner_pending and defer the review
-    // run to the bot: after the session it corrects the owner to the real
-    // requester and fires the review run so the DM reaches the right person.
-    // Falling back to the real next slot (not now-1) prevents the 30s scheduler
-    // tick from DMing the wrong owner before that correction happens.
+    // A bound owner can enter the durable review queue immediately, even if
+    // Slack reply delivery fails. OpenCode still needs owner reconciliation.
     const job = createJob({
       name,
       kind: kind === "watcher" ? "watcher" : "cron",
@@ -115,8 +113,8 @@ server.tool(
       threadTs: thread_ts,
       prompt,
       createdBy: created_by,
-      nextRunAt: nextSlot,
-      ownerPending: true,
+      nextRunAt: boundRequester ? Math.floor(Date.now() / 1000) - 1 : nextSlot,
+      ownerPending: !boundRequester,
     });
     return text(
       `Created ${kind} "${job.name}" — ${resolved.description} (${tz}), posting to <#${channel_id}>. ` +
@@ -172,27 +170,29 @@ server.tool(
     }
     if (channel_id) {
       fields.channelId = channel_id;
+      if (channel_id !== job.channel_id) fields.threadTs = null;
       changes.push(`channel → <#${channel_id}>`);
     }
 
-    if (Object.keys(fields).length > 0) {
+    const edited = Object.keys(fields).length > 0;
+    if (enabled && !job.enabled) {
+      const capped = checkJobCap(job.created_by);
+      if (capped) return text(capped);
+    }
+    if (edited) {
       // Behavior changed — trigger an immediate review run (probation resets in
       // updateJob, so the result goes to the owner's DM, not the channel).
       fields.nextRunAt = Math.floor(Date.now() / 1000) - 1;
       updateJob(job.id, fields);
     }
     if (enabled !== undefined) {
-      if (enabled && !job.enabled) {
-        const capped = checkJobCap(job.created_by);
-        if (capped) return text(capped);
-      }
-      const nextRunAt = enabled ? nextCronRun(fields.cron ?? job.cron ?? "", tz) : undefined;
+      const nextRunAt = enabled && !edited ? nextCronRun(job.cron ?? "", tz) : undefined;
       setJobEnabled(job.id, enabled, nextRunAt ?? undefined);
       changes.push(enabled ? "resumed" : "paused");
     }
     if (changes.length === 0) return text("Nothing to change — pass at least one field.");
 
-    const reviewNote = Object.keys(fields).length > 0
+    const reviewNote = edited && (enabled ?? job.enabled)
       ? " A fresh review run starts now — the result reaches the owner's DM within a minute for approval before anything posts publicly."
       : "";
     return text(`Updated "${job.name}": ${changes.join("; ")}.${reviewNote} Tell the user what changed.`);
@@ -207,8 +207,9 @@ server.tool(
   {
     requested_by: z.string().describe("Slack user ID of the CURRENT requesting user — copy verbatim from the 'User: … (user ID: U…)' line in your context, never from thread history."),
     include_all: z.boolean().optional().describe("Set true only when the user explicitly asks to see everyone's jobs. Others' prompts are still hidden."),
+    ...(boundRequester ? { private_reply: z.boolean() } : {}),
   },
-  async ({ requested_by, include_all }) => {
+  async ({ requested_by, include_all, private_reply }) => {
     const all = listJobs();
     const jobs = include_all ? all : all.filter((j) => j.created_by === requested_by);
     if (jobs.length === 0) {
@@ -220,7 +221,8 @@ server.tool(
         `name: ${j.name}`,
         `kind: ${j.kind} | cron: ${j.cron} | tz: ${j.timezone} | enabled: ${!!j.enabled} | probation_left: ${j.probation_remaining}`,
         `channel: ${j.channel_id} | owner: ${j.created_by} | last: ${j.last_status ?? "never ran"}`,
-        own ? `prompt: ${j.prompt}` : `prompt: (hidden — owned by another user)`,
+        !own ? "prompt: (hidden — owned by another user)" :
+          boundRequester && !private_reply ? "prompt: (hidden — ask the owner to continue in a DM)" : `prompt: ${j.prompt}`,
       ].join("\n");
     });
     return text(lines.join("\n\n---\n\n"));

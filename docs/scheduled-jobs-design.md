@@ -139,14 +139,16 @@ all errors swallowed to console — never crash the bot.
 
 Per tick:
 
-1. `getDueJobs(now)` — `enabled = 1 AND next_run_at <= now`.
-2. For each: insert a `job_runs` row (`running`), compute + store the *next*
-   `next_run_at` **immediately** (so a crashed run doesn't refire in a loop),
-   then dispatch to the executor. Cap concurrent runs (start: 1) — queue the rest.
-3. **Catch-up policy**: on startup, a cron job whose slot was missed while the
-   container was down runs **once** if the miss is < 24h old, else skips with
-   `last_status = 'skipped'` and a DM to the owner. Oneshots always fire if past
-   due. (launchd-style catch-up, bounded.)
+1. `getDueJobs(now)` selects enabled jobs with confirmed owners and `next_run_at <= now`.
+2. [Claim the slot](../src/schedule-tick.ts) before dispatch. A single conditional
+   update checks the owner status, enabled flag, job revision and original due
+   time. A stale claim does no work. Recurring jobs advance to the next future
+   occurrence. One-time jobs are disabled and their next run time is cleared.
+3. The catch-up window applies to every job kind. A slot up to and including
+   24 hours late runs once. For older slots the scheduler updates
+   `scheduled_jobs.last_status` to `skipped` and tries to DM the owner. Skips
+   create no `job_runs` record. The executor starts a run only for dispatched
+   jobs and processes them one at a time.
 
 ### Executor (`src/job-runner.ts`)
 
@@ -182,8 +184,8 @@ read-only; `/tmp` is the 2G executable tmpfs), exports it as `SCRATCH_DIR`,
 harvests uploads from it, and deletes it when the run record closes. All file
 writes go there — never into the checkout. Ephemerality is deliberate: anything
 worth keeping is committed (recipe/script) or uploaded to Slack; durable scratch
-on the EFS volume would recreate the stale-artifact problem `skill-manifest.ts`
-exists to clean up. Interactive/witnessed sessions get the same treatment
+on the EFS volume could leave outdated files available to later runs.
+Interactive/witnessed sessions get the same treatment
 (`/tmp/scratch/<session>/`) so drafts don't dirty the repo checkout.
 
 The prompt assembled by the executor:
@@ -215,7 +217,7 @@ established pattern, e.g. button actions in `src/index.ts:66`):
    *downloads*; add `uploadFile(channel, path, title, thread_ts)` using
    `files.getUploadURLExternal` → POST bytes → `files.completeUploadExternal`
    (flow already proven in the standalone report script). Requires the
-   `files:write` scope — already granted.
+   `files:write` scope included in the [app manifest](../slack-manifest.yaml).
 3. Parse the `snapshot` block into `job_runs.snapshot_json`; mark run `ok`.
 
 On error/timeout: mark the run, **DM the owner** with the error and a
@@ -314,7 +316,7 @@ existing repo manager if needed, and creates the job via
 schedule list                      — all jobs, next run, last status      (all users)
 schedule show <name>               — detail + last 5 runs                 (all users)
 schedule pause|resume <name>       — owner or developer
-schedule run <name>                — manual fire (respects probation)     (owner/dev)
+schedule run <name>                — manual post to the target channel    (owner/dev)
 schedule delete <name>             — owner or developer
 schedule rollback <name> [sha]     — re-pin ref                           (developer)
 ```
@@ -330,7 +332,10 @@ mileage. Jobs that post to a channel the creator isn't a member of: deny.
 
 ## 7. Trust ramp: probation
 
-Every new or edited job starts with `probation_remaining = 3`:
+The [implemented review flow](harness.md#scheduled-job-reviews)
+uses one owner approval for each new or changed job. It binds the approval to
+the reviewed job version and prevents a repeated click from posting twice.
+The original proposal below describes a longer trial of three approvals.
 
 - Probation runs execute fully but deliver to the **owner's DM**:
   > Here's what I would have posted to #channel: … `[Post it] [Needs work] [Cancel job]`
@@ -354,9 +359,9 @@ Priority-ordered; each builds on the core:
 1. **One-shot follow-ups** — "remind me Friday", "ping this thread if nobody
    replies by tomorrow." `kind = oneshot`, `thread_ts` set, prompt-only. Cheapest
    build, highest perceived proactivity: the bot *comes back unprompted*.
-2. **Delta narration** — previous `snapshot_json` injected into every run's
-   prompt; recipes require scripts to emit comparable JSON. Charts show state;
-   the narrative shows *change*.
+2. **Delta narration** — each run receives the latest `snapshot_json` for the
+   same job and destination. Recipes produce comparable JSON so the report
+   can explain what changed.
 3. **Watchers** — `kind = watcher`: check on an interval, **post only if
    interesting** (condition judged by the agent against the snapshot diff, or by
    a script exit code for hard thresholds). Silence-by-default reads as judgment.

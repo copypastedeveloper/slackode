@@ -44,6 +44,27 @@ test("cost includes helper calls and failed work once, without inflating primary
   assert.match(handleStatsCommand("stats --cost --model other/missing", "C10")!, /No matching turns/);
 });
 
+test("schedule show separates engines and omits the per-success average for partial pricing", async () => {
+  const { createJob } = await import("../db/jobs.js");
+  const { handleScheduleCommand } = await import("./schedule-commands.js");
+  const job = createJob({ name: "costs", createdBy: "owner", channelId: "C5",
+    kind: "watcher", cron: "0 9 * * *", prompt: "check", nextRunAt: 100 });
+  const base = { userId: "job::costs", channelId: "C5", outcome: "success" } as const;
+  recordTurn({ ...base, sessionId: "ses_old", costUsd: 99 });
+  getDb().prepare("UPDATE turns SET ts = ? WHERE session_id = ?").run(job.created_at - 1, "ses_old");
+  recordTurn({ ...base, sessionId: "ses_a", costUsd: 0.08 });
+  recordTurn({ ...base, sessionId: "ses_b", outcome: "timeout" });
+  recordTurn({ ...base, sessionId: "harness_a", costUsd: 0.06, cacheWriteTokens: 200 });
+  recordTurn({ ...base, sessionId: "harness_b", outcome: "error", costUsd: 0.01 });
+  recordTurn({ ...base, userId: "job::other", sessionId: "harness_other", costUsd: 50 });
+  const report = await handleScheduleCommand("schedule show costs", "C5", "owner",
+    {} as Parameters<typeof handleScheduleCommand>[3]);
+  assert.match(report!, /4 model turns .*200 write.*\$0\.1500 estimated · 1 turn without a price/);
+  assert.match(report!, /Harness\* +1\/2 succeeded · \$0\.0700 reported · \$0\.0700 per successful turn/);
+  assert.match(report!, /OpenCode\* +1\/2 succeeded · \$0\.0800 reported · 1\/2 priced/);
+  assert.equal(report!.match(/per successful turn/g)?.length, 1);
+});
+
 test("quality reports split runtime costs by recorded session, counting priced failures once", () => {
   const input = { userId: "U1", channelId: "C1", outcome: "success" } as const;
   recordTurn({ ...input, sessionId: "harness_abc", costUsd: 0.05 });

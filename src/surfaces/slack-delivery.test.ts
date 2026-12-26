@@ -451,6 +451,37 @@ test("the Slack SDK respects rate limits and never retries an extra post with a 
   assert.equal(state().uncertain, 1);
 });
 
+test("a dropped reply to an approved job post cannot trigger Slack SDK retries", async t => {
+  const { reviewJobRun } = await import("../job-runner.js");
+  const { Action } = await import("../constants.js");
+  const jobs = await import("../db/jobs.js");
+  const job = jobs.createJob({ name: "drop", createdBy: "owner", channelId: "target",
+    kind: "cron", cron: "0 9 * * *", prompt: "test", nextRunAt: 1 });
+  const run = jobs.startRun(job.id, job.revision);
+  jobs.finishRun(run, "ok", { postMarkdown: "draft" });
+  let posts = 0;
+  const http = createServer((req, res) => {
+    req.resume();
+    if (req.url === "/api/conversations.members") {
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, members: ["owner"] }));
+    }
+    if (req.url !== "/api/chat.postMessage") return res.writeHead(400).end();
+    posts++;
+    req.socket.destroy();
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  t.after(() => { http.closeAllConnections(); http.close(); });
+  const address = http.address();
+  assert.ok(address && typeof address === "object");
+  const client = new WebClient("fixture", { slackApiUrl: `http://127.0.0.1:${address.port}/api/`,
+    retryConfig: { retries: 2, minTimeout: 10 } });
+  assert.match((await reviewJobRun(Action.JOB_POST, run, "owner", client))!, /couldn't confirm/);
+  assert.equal(await reviewJobRun(Action.JOB_POST, run, "owner", client), undefined);
+  assert.equal(posts, 1);
+  assert.equal(jobs.getJob(job.name)?.probation_remaining, 1);
+});
+
 test("a delayed progress edit drains before final delivery and late events stay suppressed", async () => {
   let release!: () => void;
   const wait = new Promise<void>(resolve => { release = resolve; });

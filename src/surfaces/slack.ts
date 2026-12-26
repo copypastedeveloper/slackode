@@ -8,7 +8,7 @@ import type { KnownBlock } from "@slack/types";
 import { Action, TURN_SLOW_CHECK_MS } from "../constants.js";
 import { askForShorterResponse, type AskQuestionOpts } from "../agents/client.js";
 import { getRun } from "../run-registry.js";
-import { listJobs, getJobById, reassignJobOwner } from "../db/jobs.js";
+import { listJobs, reassignJobOwner } from "../db/jobs.js";
 import { runJob } from "../job-runner.js";
 import { isHarness } from "../agents/runtime.js";
 import { slackThreadKey, type SlackThread } from "../db/slack-threads.js";
@@ -187,8 +187,7 @@ async function reconcilePendingJobOwnership(
       if (job.created_by !== userId) {
         console.log(`[jobs] correcting owner of ${job.name}: ${job.created_by} -> ${userId}`);
       }
-      reassignJobOwner(job.id, userId);
-      const fresh = getJobById(job.id);
+      const fresh = reassignJobOwner(job.id, userId);
       if (fresh?.enabled) {
         // Fire-and-forget: the review run spawns its own session and DMs the owner.
         runJob(fresh, client).catch((err) =>

@@ -1,11 +1,9 @@
 import type { WebClient } from "@slack/web-api";
-import { getDueJobs, advanceJob, recordJobOutcome, markOrphanedRuns, type JobRow } from "./db/jobs.js";
-import { nextCronRun } from "./schedule-parse.js";
+import { markOrphanedRuns, type JobRow } from "./db/jobs.js";
+import { runDueJobs } from "./schedule-tick.js";
 import { runJob } from "./job-runner.js";
 
 const TICK_MS = 30_000;
-// A cron slot missed by more than this (bot was down) is skipped, not replayed.
-const CATCH_UP_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 let tickInterval: ReturnType<typeof setInterval> | undefined;
 let running = false;
@@ -14,26 +12,15 @@ async function tick(client: WebClient): Promise<void> {
   if (running) return; // previous tick's runs still in flight
   running = true;
   try {
-    const nowMs = Date.now();
-    const due = getDueJobs(Math.floor(nowMs / 1000));
-
-    for (const job of due) {
-      // Claim the slot before running so a crash mid-run can't refire in a loop.
-      advanceJob(job.id, job.kind === "oneshot" ? null : nextCronRun(job.cron!, job.timezone));
-
-      const missedByMs = nowMs - (job.next_run_at ?? 0) * 1000;
-      if (missedByMs > CATCH_UP_WINDOW_MS) {
-        recordJobOutcome(job.id, "skipped");
+    await runDueJobs({
+      run: job => runJob(job, client),
+      async skipped(job, missedByMs) {
         console.warn(`[scheduler] ${job.name}: slot missed by ${Math.round(missedByMs / 3600000)}h — skipping`);
         await notifySkipped(client, job, missedByMs).catch((err) =>
           console.error(`[scheduler] skip-DM failed for ${job.name}:`, err),
         );
-        continue;
-      }
-
-      // Sequential on purpose: one unattended session at a time on the shared server.
-      await runJob(job, client);
-    }
+      },
+    });
   } catch (err) {
     console.error("[scheduler] tick failed:", err);
   } finally {

@@ -23,7 +23,7 @@ import {
   restoreOpencodeDb, startPeriodicOpencodeDbSnapshot, stopPeriodicOpencodeDbSnapshot, finalSnapshotOpencodeDb,
 } from "./opencode-db-sync.js";
 import { startScheduler, stopScheduler } from "./scheduler.js";
-import { approveProbationRun, approveProbationRunNoPost, rejectProbationRun, pauseJobFromRun } from "./job-runner.js";
+import { JOB_ACCESS_ERROR, reviewJobRun } from "./job-runner.js";
 import { handleMention } from "./handlers/mention.js";
 import { handleDm } from "./handlers/dm.js";
 import { registerCodingActions } from "./handlers/coding-actions.js";
@@ -61,17 +61,20 @@ app.event("message", handleDm);
 registerCodingActions(app);
 registerToolActions(app);
 
-// Scheduled-job probation buttons. These live in the job owner's DM, so the
-// clicker is the owner by construction; we replace the button message with the
-// outcome so a decision can't be applied twice.
-function registerProbationAction(actionId: string, handle: (runId: string) => Promise<string> | string): void {
+// Validate ownership and consume the review in SQLite before publishing.
+for (const actionId of [Action.JOB_POST, Action.JOB_APPROVE, Action.JOB_NEEDS_WORK, Action.JOB_PAUSE] as const) {
   app.action(actionId, async ({ action, ack, body, client }) => {
     await ack();
     const runId = (action as { value: string }).value;
     const channel = (body as { channel?: { id: string } }).channel?.id;
     const messageTs = (body as { message?: { ts: string } }).message?.ts;
-    const outcome = await handle(runId);
-    if (channel && messageTs) {
+    if (!runId || !body.user?.id) return;
+    const outcome = await reviewJobRun(actionId, runId, body.user.id, client);
+    if (!outcome) return;
+    if (outcome === JOB_ACCESS_ERROR && channel) {
+      // A failed lookup leaves the review open for a retry.
+      await client.chat.postEphemeral({ channel, user: body.user.id, text: outcome });
+    } else if (channel && messageTs) {
       await client.chat.update({ channel, ts: messageTs, text: outcome, blocks: [] });
     } else if (channel) {
       await client.chat.postMessage({ channel, text: outcome });
@@ -123,11 +126,6 @@ app.action(Action.RUN_KEEP_WAITING, async ({ action, ack, body, client, context 
     }).catch(() => {});
   }
 });
-
-registerProbationAction(Action.JOB_POST, (runId) => approveProbationRun(runId, app.client));
-registerProbationAction(Action.JOB_APPROVE, (runId) => approveProbationRunNoPost(runId));
-registerProbationAction(Action.JOB_NEEDS_WORK, rejectProbationRun);
-registerProbationAction(Action.JOB_PAUSE, pauseJobFromRun);
 
 // GitHub Connect button → open modal
 app.action(Action.GITHUB_CONNECT, async ({ action, ack, body, client }) => {
