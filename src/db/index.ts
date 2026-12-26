@@ -3,7 +3,7 @@ import path from "node:path";
 
 export type AuthType = "api_key" | "oauth";
 
-const DB_PATH = process.env.SESSIONS_DB_PATH || path.join(process.cwd(), "sessions.db");
+export const DB_PATH = process.env.SESSIONS_DB_PATH || path.join(process.cwd(), "sessions.db");
 
 let db: Database.Database;
 
@@ -11,6 +11,15 @@ export function getDb(): Database.Database {
   if (!db) {
     db = new Database(DB_PATH);
     db.pragma("journal_mode = WAL");
+    db.exec(`CREATE TABLE IF NOT EXISTS agent_event_claims (
+      event_key BLOB PRIMARY KEY NOT NULL,
+      message_key BLOB UNIQUE,
+      accepted_at INTEGER NOT NULL DEFAULT (unixepoch())
+    ) WITHOUT ROWID`);
+    db.exec(`CREATE TABLE IF NOT EXISTS slack_setup_messages (
+      channel TEXT NOT NULL, message_ts TEXT NOT NULL,
+      PRIMARY KEY (channel, message_ts)
+    ) WITHOUT ROWID`);
     db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         thread_key TEXT PRIMARY KEY,
@@ -20,6 +29,52 @@ export function getDb(): Database.Database {
         created_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
+    // Runtime binding and acknowledgement state only. Transcripts live in the conversation store.
+    db.exec(`CREATE TABLE IF NOT EXISTS harness_sessions (
+      session_id TEXT PRIMARY KEY,
+      purpose TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      thread TEXT NOT NULL,
+      legacy_thread TEXT,
+      committed INTEGER NOT NULL DEFAULT 0,
+      revision TEXT,
+      history_id TEXT,
+      other_history_id TEXT
+    )`);
+    db.exec(`CREATE INDEX IF NOT EXISTS harness_thread_sessions ON harness_sessions(purpose, scope, thread)`);
+    const historyColumns = db.pragma("table_info(harness_sessions)") as { name: string }[];
+    for (const name of ["revision", "history_id", "other_history_id", "legacy_thread"]) {
+      if (!historyColumns.some(c => c.name === name)) db.exec(`ALTER TABLE harness_sessions ADD COLUMN ${name} TEXT`);
+    }
+    // A placeholder may be visible in Slack before its timestamp reaches this process.
+    db.exec(`CREATE TABLE IF NOT EXISTS slack_question_posts (
+      id TEXT PRIMARY KEY,
+      team_id TEXT NOT NULL,
+      bot_user_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      thread_ts TEXT NOT NULL,
+      placeholder_ts TEXT,
+      failures INTEGER NOT NULL DEFAULT 0,
+      retry_at INTEGER,
+      UNIQUE (team_id, bot_user_id, channel_id, placeholder_ts)
+    )`);
+    // Transient Slack payloads only. Remove each record as soon as Slack confirms delivery.
+    db.exec(`CREATE TABLE IF NOT EXISTS harness_slack_replies (
+      id TEXT PRIMARY KEY,
+      team_id TEXT NOT NULL,
+      bot_user_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      placeholder_ts TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      iv TEXT NOT NULL,
+      tag TEXT NOT NULL,
+      next_part INTEGER NOT NULL DEFAULT 0,
+      uncertain INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0,
+      retry_at INTEGER,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE (team_id, bot_user_id, channel_id, placeholder_ts)
+    )`);
     // Migrations for existing databases.
     try {
       db.exec(`ALTER TABLE sessions ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0`);
