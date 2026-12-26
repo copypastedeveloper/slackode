@@ -356,6 +356,8 @@ export function getDb(): Database.Database {
         channel_name TEXT,
         thread_key TEXT,
         session_id TEXT,
+        model_key TEXT,
+        activity TEXT,
         agent TEXT,
         repo_name TEXT,
         tools_enabled TEXT,
@@ -373,10 +375,14 @@ export function getDb(): Database.Database {
         reasoning_tokens INTEGER,
         cache_read_tokens INTEGER,
         cache_write_tokens INTEGER,
+        cache_policy TEXT,
+        cache_write_1h_tokens INTEGER,
+        incomplete_usage INTEGER,
         cost_usd REAL
       )
     `);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts)`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_turns_thread_session ON turns(thread_key, session_id)`);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_turns_user_ts ON turns(user_id, ts)`);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_turns_channel_ts ON turns(channel_id, ts)`);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_turns_outcome_ts ON turns(outcome, ts)`);
@@ -385,6 +391,14 @@ export function getDb(): Database.Database {
       try { db.exec(`ALTER TABLE turns ADD COLUMN ${col} INTEGER`); } catch { /* exists */ }
     }
     try { db.exec(`ALTER TABLE turns ADD COLUMN cost_usd REAL`); } catch { /* exists */ }
+    // Do not backfill from the current configuration. Older turns may have used different settings.
+    const columnExists = db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name=?");
+    for (const [name, type] of [
+      ["model_key", "TEXT"], ["activity", "TEXT"], ["cache_policy", "TEXT"], ["cache_write_1h_tokens", "INTEGER"],
+      ["incomplete_usage", "INTEGER"],
+    ]) {
+      if (!columnExists.get(name)) db.exec(`ALTER TABLE turns ADD COLUMN ${name} ${type}`);
+    }
   }
   return db;
 }
