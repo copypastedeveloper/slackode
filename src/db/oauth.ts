@@ -5,6 +5,8 @@ import { type ToolRow } from "./tools.js";
 export interface OAuthStateRow {
   tool_name: string;
   client_id: string | null;
+  client_issuer: string | null;
+  token_issuer: string | null;
   client_secret: string | null;
   client_id_issued_at: number | null;
   client_secret_expires_at: number | null;
@@ -37,12 +39,13 @@ export function upsertOAuthTokens(
     refreshTokenIv?: string;
     refreshTokenTag?: string;
     expiryDate?: number | null;
+    issuer?: string;
   },
 ): void {
   getDb()
     .prepare(`
-      INSERT INTO oauth_state (tool_name, access_token, access_token_iv, access_token_tag, refresh_token, refresh_token_iv, refresh_token_tag, expiry_date, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
+      INSERT INTO oauth_state (tool_name, access_token, access_token_iv, access_token_tag, refresh_token, refresh_token_iv, refresh_token_tag, expiry_date, token_issuer, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
       ON CONFLICT(tool_name) DO UPDATE SET
         access_token = excluded.access_token,
         access_token_iv = excluded.access_token_iv,
@@ -51,6 +54,7 @@ export function upsertOAuthTokens(
         refresh_token_iv = excluded.refresh_token_iv,
         refresh_token_tag = excluded.refresh_token_tag,
         expiry_date = excluded.expiry_date,
+        token_issuer = excluded.token_issuer,
         updated_at = unixepoch()
     `)
     .run(
@@ -62,6 +66,7 @@ export function upsertOAuthTokens(
       tokens.refreshTokenIv ?? null,
       tokens.refreshTokenTag ?? null,
       tokens.expiryDate ?? null,
+      tokens.issuer ?? null,
     );
 }
 
@@ -69,6 +74,7 @@ export function upsertOAuthClientInfo(
   toolName: string,
   info: {
     clientId: string;
+    issuer?: string;
     clientSecret?: string | null;
     clientIdIssuedAt?: number | null;
     clientSecretExpiresAt?: number | null;
@@ -80,10 +86,11 @@ export function upsertOAuthClientInfo(
 ): void {
   getDb()
     .prepare(`
-      INSERT INTO oauth_state (tool_name, client_id, client_secret, client_id_issued_at, client_secret_expires_at, client_manual, oauth_public, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())
+      INSERT INTO oauth_state (tool_name, client_id, client_secret, client_id_issued_at, client_secret_expires_at, client_manual, oauth_public, client_issuer, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
       ON CONFLICT(tool_name) DO UPDATE SET
         client_id = excluded.client_id,
+        client_issuer = excluded.client_issuer,
         client_secret = excluded.client_secret,
         client_id_issued_at = excluded.client_id_issued_at,
         client_secret_expires_at = excluded.client_secret_expires_at,
@@ -99,6 +106,7 @@ export function upsertOAuthClientInfo(
       info.clientSecretExpiresAt ?? null,
       info.manual ? 1 : 0,
       info.isPublic ? 1 : 0,
+      info.issuer ?? null,
     );
 }
 
@@ -119,41 +127,30 @@ export function setOAuthPublic(toolName: string, isPublic: boolean): void {
     .run(toolName, isPublic ? 1 : 0);
 }
 
-export function upsertOAuthCodeVerifier(toolName: string, codeVerifier: string): void {
-  getDb()
-    .prepare(`
-      INSERT INTO oauth_state (tool_name, code_verifier, updated_at)
-      VALUES (?, ?, unixepoch())
-      ON CONFLICT(tool_name) DO UPDATE SET
-        code_verifier = excluded.code_verifier,
-        updated_at = unixepoch()
-    `)
-    .run(toolName, codeVerifier);
-}
-
-export function savePendingOAuthState(state: string, toolName: string, codeVerifier?: string): void {
+export function savePendingOAuthState(state: string, toolName: string, codeVerifier: string): void {
   getDb()
     .prepare(
       "INSERT OR REPLACE INTO oauth_pending_states (state, tool_name, code_verifier, created_at) VALUES (?, ?, ?, unixepoch())"
     )
-    .run(state, toolName, codeVerifier ?? null);
+    .run(state, toolName, codeVerifier);
 }
 
-export function findAndDeletePendingOAuthState(
-  state: string,
-): { toolName: string; codeVerifier: string | null } | null {
-  const database = getDb();
-  const row = database
-    .prepare("SELECT tool_name, code_verifier FROM oauth_pending_states WHERE state = ?")
-    .get(state) as { tool_name: string; code_verifier: string | null } | undefined;
-
-  if (!row) return null;
-
-  database.prepare("DELETE FROM oauth_pending_states WHERE state = ?").run(state);
-  return { toolName: row.tool_name, codeVerifier: row.code_verifier };
+/** Consume the exact login once. A code alone only identifies a single pending login. */
+export function takeOAuthVerifier(toolName: string, state?: string): string | undefined {
+  const db = getDb();
+  if (!state) {
+    const states = db.prepare("SELECT state FROM oauth_pending_states WHERE tool_name=? LIMIT 2")
+      .pluck().all(toolName) as string[];
+    if (states.length !== 1) return;
+    [state] = states;
+  }
+  const verifier = db.prepare("DELETE FROM oauth_pending_states WHERE tool_name=? AND state=? RETURNING code_verifier")
+    .pluck().get(toolName, state);
+  return typeof verifier === "string" ? verifier : undefined;
 }
 
 export function clearOAuthState(toolName: string): void {
+  getDb().prepare("DELETE FROM oauth_pending_states WHERE tool_name = ?").run(toolName);
   getDb().prepare("DELETE FROM oauth_state WHERE tool_name = ?").run(toolName);
 }
 
@@ -162,12 +159,13 @@ export function clearOAuthState(toolName: string): void {
  * (used for re-auth of tools with manually configured client credentials).
  */
 export function clearOAuthTokens(toolName: string): void {
+  getDb().prepare("DELETE FROM oauth_pending_states WHERE tool_name = ?").run(toolName);
   getDb()
     .prepare(`
       UPDATE oauth_state SET
         access_token = NULL, access_token_iv = NULL, access_token_tag = NULL,
         refresh_token = NULL, refresh_token_iv = NULL, refresh_token_tag = NULL,
-        expiry_date = NULL, code_verifier = NULL,
+        expiry_date = NULL, code_verifier = NULL, token_issuer = NULL,
         updated_at = unixepoch()
       WHERE tool_name = ?
     `)

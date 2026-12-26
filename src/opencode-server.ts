@@ -9,12 +9,18 @@ const HEALTH_URL = `http://${HOSTNAME}:${PORT}/global/health`;
 
 let repoDir: string;
 
-export const { startServer, stopServer, restartServer, waitForRestart, isRestarting } = createServerSupervisor({
+const supervisor = createServerSupervisor({
   configure: () => writeOpencodeConfig(repoDir),
   spawn: spawnServer,
   ready: () => waitForHealth({ url: HEALTH_URL, label: "OpenCode server" }),
   stop: stopChild,
 });
+export const { startServer, stopServer, waitForRestart, isRestarting } = supervisor;
+
+export async function restartServer(): Promise<number> {
+  // In a pure Harness installation the worker reads the registry on every run.
+  return repoDir ? supervisor.restartServer() : 0;
+}
 
 /**
  * Set the repo directory used for config generation and server cwd.

@@ -1,49 +1,72 @@
-import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
+import { isDeepStrictEqual } from "node:util";
+import { discoverOAuthServerInfo, refreshAuthorization, selectResourceURL } from "@modelcontextprotocol/sdk/client/auth.js";
 import { MCPOAuthProvider } from "./oauth-provider.js";
-import { getOAuthAccessToken, getOAuthTools } from "../sessions.js";
+import { getOAuthAccessToken, getOAuthState, getOAuthTools, getToolFromDb } from "../sessions.js";
 import { restartServer } from "../opencode-server.js";
 
-/** Minimum remaining lifetime before we proactively refresh (5 minutes). */
 const REFRESH_THRESHOLD_MS = 5 * 60 * 1000;
+const refreshing = new Map<string, Promise<void>>();
 
-/**
- * Return a valid access token for the given OAuth tool, refreshing if needed.
- * Returns undefined if the tool has never been authorized.
- */
-export async function ensureFreshToken(
-  toolName: string,
-  serverUrl: string,
-): Promise<string | undefined> {
+/** Several threads, the tool picker and the timer can all discover the same expiring token.
+ * Redeem a rotating refresh token once. Only the interactive admin flow may start a login. */
+export async function ensureFreshToken(toolName: string, serverUrl: string, signal?: AbortSignal): Promise<string | undefined> {
+  signal?.throwIfAborted();
   const stored = getOAuthAccessToken(toolName);
-  if (!stored) return undefined;
-
-  // If token is still valid (>5 min remaining), return it
+  if (!stored) return;
   if (stored.expiryDate === null || stored.expiryDate - Date.now() > REFRESH_THRESHOLD_MS) {
     return stored.accessToken;
   }
-
-  // Token is expired or about to expire — try to refresh
-  console.log(`[oauth:${toolName}] Access token expired or expiring soon, attempting refresh...`);
-
-  try {
-    const provider = new MCPOAuthProvider(toolName);
-    const result = await auth(provider, { serverUrl });
-
-    if (result === "AUTHORIZED") {
-      const refreshed = getOAuthAccessToken(toolName);
-      if (refreshed) {
-        console.log(`[oauth:${toolName}] Token refreshed successfully.`);
-        return refreshed.accessToken;
-      }
+  let pending = refreshing.get(toolName);
+  if (!pending) {
+    pending = refresh(toolName, serverUrl)
+      .catch(() => { console.warn(`[oauth:${toolName}] Refresh failed. Check the tool authorization.`); })
+      .finally(() => refreshing.delete(toolName));
+    refreshing.set(toolName, pending);
+  }
+  // Stop cancels just this waiter. Other turns may still need the same exchange.
+  if (signal) {
+    let abort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    try {
+      await Promise.race([pending, cancelled]);
+    } finally {
+      signal.removeEventListener("abort", abort);
     }
+  } else await pending;
+  const current = getOAuthAccessToken(toolName);
+  if (getToolFromDb(toolName)?.mcp_url !== serverUrl) return;
+  if (current && (current.expiryDate === null || current.expiryDate > Date.now())) return current.accessToken;
+}
 
-    console.warn(`[oauth:${toolName}] Token refresh returned: ${result}`);
-    return stored.accessToken; // Return stale token as fallback
-  } catch (err) {
-    console.error(`[oauth:${toolName}] Token refresh failed:`, err);
-    // Return the existing token even if expired — the MCP server will reject it
-    // and the admin can re-auth via `tool auth <name>`
-    return stored.accessToken;
+async function refresh(toolName: string, serverUrl: string) {
+  const original = getOAuthState(toolName);
+  const tool = getToolFromDb(toolName);
+  if (!original?.refresh_token || !tool?.enabled || tool.mcp_url !== serverUrl || tool.auth_type !== "oauth") return;
+  const provider = new MCPOAuthProvider(toolName);
+  const [client, tokens] = await Promise.all([provider.clientInformation(), provider.tokens()]);
+  if (!client || !tokens?.refresh_token) return;
+  const signal = AbortSignal.timeout(12_000);
+  const fetchFn: typeof fetch = (url, init) => fetch(url, { ...init, signal });
+  const { authorizationServerUrl, authorizationServerMetadata, resourceMetadata } =
+    await discoverOAuthServerInfo(serverUrl, { fetchFn });
+  const issuer = String(authorizationServerUrl);
+  if ((tokens.issuer && tokens.issuer !== issuer) || (client.issuer && client.issuer !== issuer)) return;
+  const resource = await selectResourceURL(serverUrl, provider, resourceMetadata);
+  const unchanged = () => isDeepStrictEqual(getOAuthState(toolName), original) &&
+    isDeepStrictEqual(getToolFromDb(toolName), tool);
+  if (!unchanged()) return;
+  const next = await refreshAuthorization(authorizationServerUrl, {
+    metadata: authorizationServerMetadata, clientInformation: client, refreshToken: tokens.refresh_token,
+    resource: resource && resourceMetadata ? resourceMetadata.resource : resource, fetchFn,
+  });
+  // A revoke, admin login or registration change during the request takes precedence.
+  if (!unchanged()) return;
+  await provider.saveTokens({ ...next, issuer });
+  if (!client.issuer && getOAuthState(toolName)?.client_id === client.client_id) {
+    await provider.saveClientInformation({ ...client, issuer });
   }
 }
 

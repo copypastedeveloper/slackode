@@ -86,11 +86,6 @@ export function getDb(): Database.Database {
     } catch {
       // Column already exists — ignore.
     }
-    try {
-      db.exec(`ALTER TABLE tools ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'api_key'`);
-    } catch {
-      // Column already exists — ignore.
-    }
     db.exec(`
       CREATE TABLE IF NOT EXISTS oauth_state (
         tool_name TEXT PRIMARY KEY,
@@ -122,6 +117,12 @@ export function getDb(): Database.Database {
       db.exec(`ALTER TABLE oauth_state ADD COLUMN oauth_public INTEGER NOT NULL DEFAULT 0`);
     } catch {
       // Column already exists — ignore.
+    }
+    // Keep the SDK's authorization server bindings across restarts. Legacy
+    // credentials acquire their issuer on the next successful exchange.
+    const columns = db.pragma("table_info(oauth_state)") as { name: string }[];
+    for (const column of ["client_issuer", "token_issuer"]) {
+      if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE oauth_state ADD COLUMN ${column} TEXT`);
     }
     db.exec(`
       CREATE TABLE IF NOT EXISTS oauth_pending_states (
@@ -163,9 +164,11 @@ export function getDb(): Database.Database {
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
+    db.exec("CREATE TABLE IF NOT EXISTS app_bootstrap (name TEXT PRIMARY KEY) WITHOUT ROWID");
     db.exec(`
       CREATE TABLE IF NOT EXISTS tools (
         name TEXT PRIMARY KEY,
+        revision TEXT NOT NULL,
         description TEXT NOT NULL,
         instruction TEXT NOT NULL,
         mcp_type TEXT NOT NULL,
@@ -183,8 +186,19 @@ export function getDb(): Database.Database {
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
+    if (!(db.pragma("table_info(tools)") as { name: string }[]).some(c => c.name === "revision")) {
+      db.transaction(() => {
+        db.exec("ALTER TABLE tools ADD COLUMN revision TEXT NOT NULL DEFAULT ''");
+        db.exec("UPDATE tools SET revision=lower(hex(randomblob(16)))");
+      })();
+    }
+    try {
+      db.exec(`ALTER TABLE tools ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'api_key'`);
+    } catch {
+      // Column already exists — ignore.
+    }
     // allowed_tools: comma-separated MCP tool names (or globs) to allow for this
-    // server; NULL/empty means all tools are allowed. See opencode-config.ts.
+    // server. NULL/blank means all tools, '[]' means none. See db/tools.ts.
     try {
       db.exec(`ALTER TABLE tools ADD COLUMN allowed_tools TEXT`);
     } catch {

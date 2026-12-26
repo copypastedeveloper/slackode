@@ -1,6 +1,6 @@
 import type { WebClient } from "@slack/web-api";
 import type { KnownBlock, View } from "@slack/types";
-import { getToolFromDb, parseAllowedTools, setToolAllowedTools } from "../sessions.js";
+import { allowsMcpTool, getToolFromDb, setToolAllowedTools } from "../sessions.js";
 import { listMcpTools } from "../mcp/list-tools.js";
 import { Action } from "../constants.js";
 
@@ -56,9 +56,8 @@ function errorView(toolName: string, message: string): View {
   };
 }
 
-function checklistView(toolName: string, toolNames: string[], allowed: string[]): View {
-  // Empty allowlist means "all allowed" → start with everything checked.
-  const checkedSet = allowed.length === 0 ? new Set(toolNames) : new Set(allowed);
+function checklistView(toolName: string, revision: string, toolNames: string[], allowed: string[]): View {
+  const checkedSet = new Set(allowed);
 
   const blocks: KnownBlock[] = [
     {
@@ -93,7 +92,7 @@ function checklistView(toolName: string, toolNames: string[], allowed: string[])
   return {
     type: "modal",
     callback_id: TOOL_CONFIGURE_MODAL_CALLBACK,
-    private_metadata: JSON.stringify({ toolName, all: toolNames }),
+    private_metadata: JSON.stringify({ toolName, revision, all: toolNames }),
     title: { type: "plain_text", text: "Configure tools" },
     submit: { type: "plain_text", text: "Save" },
     close: { type: "plain_text", text: "Cancel" },
@@ -104,8 +103,8 @@ function checklistView(toolName: string, toolNames: string[], allowed: string[])
 /** Fetch the server's tools and render the checklist into an existing modal (open or retry). */
 async function renderInto(client: WebClient, viewId: string, toolName: string): Promise<void> {
   const tool = getToolFromDb(toolName);
-  if (!tool) {
-    await client.views.update({ view_id: viewId, view: errorView(toolName, "Tool not found.") });
+  if (!tool?.enabled) {
+    await client.views.update({ view_id: viewId, view: errorView(toolName, "Tool removed or disabled.") });
     return;
   }
   try {
@@ -114,8 +113,8 @@ async function renderInto(client: WebClient, viewId: string, toolName: string): 
       await client.views.update({ view_id: viewId, view: errorView(toolName, "The server reported no tools.") });
       return;
     }
-    const allowed = parseAllowedTools(tool.allowed_tools);
-    await client.views.update({ view_id: viewId, view: checklistView(toolName, toolNames, allowed) });
+    const allowed = toolNames.filter(name => allowsMcpTool(tool, name));
+    await client.views.update({ view_id: viewId, view: checklistView(toolName, tool.revision, toolNames, allowed) });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await client.views.update({ view_id: viewId, view: errorView(toolName, msg) });
@@ -143,17 +142,26 @@ export function saveConfigureSubmission(view: {
   private_metadata: string;
   state: { values: Record<string, Record<string, { selected_options?: Array<{ value: string }> }>> };
 }): { toolName: string; selected: string[]; all: string[] } | null {
-  const meta = JSON.parse(view.private_metadata) as { toolName: string; all?: string[] };
+  const meta = JSON.parse(view.private_metadata) as { toolName: string; revision?: string; all?: string[] };
   const all = meta.all ?? [];
-  const selected: string[] = [];
+  const tool = getToolFromDb(meta.toolName);
+  if (!tool?.enabled || tool.revision !== meta.revision || !all.length) return null;
+  const checked = new Set<string>();
   for (const [blockId, actions] of Object.entries(view.state.values)) {
     if (!blockId.startsWith("tools_")) continue;
     for (const opts of Object.values(actions)) {
-      for (const o of opts.selected_options ?? []) selected.push(o.value);
+      for (const o of opts.selected_options ?? []) checked.add(o.value);
     }
   }
+  const selected = all.filter(name => checked.has(name));
+  // Preserve globs when a user simply reopens and saves the modal.
+  if (all.every(name => checked.has(name) === allowsMcpTool(tool, name))) return null;
   // All selected ⇒ store null (all allowed) so future-added tools stay available.
   const allSelected = all.length > 0 && selected.length === all.length;
-  setToolAllowedTools(meta.toolName, allSelected ? null : selected);
+  // A bare name that already starts with the server prefix needs a second
+  // prefix in the stored rule to distinguish it from a fully qualified name.
+  const prefix = meta.toolName + "_";
+  const rules = selected.map(name => name.startsWith(prefix) ? prefix + name : name);
+  setToolAllowedTools(meta.toolName, allSelected ? null : rules);
   return { toolName: meta.toolName, selected, all };
 }

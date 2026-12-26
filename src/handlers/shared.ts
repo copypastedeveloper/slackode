@@ -127,7 +127,7 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
 
     // ── Admin-only: tool add conversation flow ──
     if (hasRole(userId, "admin")) {
-      const addReply = await advanceToolAdd(channelId, userId, question, client, threadTs);
+      const addReply = await advanceToolAdd(channelId, userId, question, client, threadTs, eventTs);
       if (addReply === "__handled__") {
         return; // Already posted (e.g. OAuth button)
       }

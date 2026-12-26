@@ -4,24 +4,21 @@ import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import {
   getToolFromDb, getAllTools, upsertTool, removeTool,
   setToolKey, setToolEnabled, getToolKey, getOAuthAccessToken,
-  clearOAuthState, clearOAuthTokens, getOAuthState, upsertOAuthClientInfo, setOAuthPublic,
+  clearOAuthState, clearOAuthTokens, getOAuthState, upsertOAuthClientInfo, setOAuthPublic, takeOAuthVerifier,
   setToolAllowedTools, parseAllowedTools,
-  type UpsertToolOpts, type AuthType,
+  hasRequiredToolKey, type UpsertToolOpts, type ToolRow,
 } from "../sessions.js";
 import { restartServer } from "../opencode-server.js";
 import { MCPOAuthProvider } from "../mcp/oauth-provider.js";
 import { configureButtonBlock } from "./tool-configure.js";
 import { Action } from "../constants.js";
 import { unwrapSlackLink } from "../utils/formatting.js";
+import { hasRole } from "../db/permissions.js";
+import { markSetupMessage } from "../db/slack-threads.js";
 
 /** Would this tool be included in the generated config? */
-function isToolActive(tool: { enabled: number; mcp_type: string; auth_type: AuthType }, key: string | undefined): boolean {
-  if (!tool.enabled) return false;
-  if (tool.auth_type === "oauth") {
-    return true; // OAuth tools are "active" if enabled — config gen skips if no token
-  }
-  // Remote tools require a key; local tools work without one.
-  return tool.mcp_type === "local" || !!key;
+function isToolActive(tool: ToolRow): boolean {
+  return !!tool.enabled && (tool.auth_type === "oauth" || hasRequiredToolKey(tool, getToolKey(tool)));
 }
 
 /** Check if an OAuth tool has a valid access token. */
@@ -34,6 +31,8 @@ function isOAuthToolActive(toolName: string): boolean {
 interface AddState {
   step: "description" | "instruction" | "mcp_type" | "mcp_url" | "auth_type" | "oauth_client" | "mcp_command" | "needs_key";
   name: string;
+  /** Set once the wizard has created its OAuth registration. */
+  revision?: string;
   description?: string;
   instruction?: string;
   mcpType?: string;
@@ -44,6 +43,12 @@ interface AddState {
 
 const addStates = new Map<string, AddState>();
 const STATE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const sharedAccountNotice = "*Shared account.* People and scheduled jobs use the same account wherever this server is enabled. " +
+  "Choose a dedicated account with limited access.";
+
+function requestToolKey(name: string) {
+  return `Tool \`${name}\` registered.\n${sharedAccountNotice}\nIn a DM with me, run \`tool set-key ${name} <api-key>\`.`;
+}
 
 function stateKey(channelId: string, userId: string): string {
   return `${channelId}:${userId}`;
@@ -85,7 +90,7 @@ async function initiateOAuthFlow(toolName: string, serverUrl: string): Promise<O
     if (authUrl) {
       return {
         text: (
-          `Tool \`${toolName}\` requires OAuth authorization.\n` +
+          `Tool \`${toolName}\` requires OAuth authorization.\n${sharedAccountNotice}\n` +
           `1. <${authUrl}|Click here to authenticate>\n` +
           `2. After approving, copy the code and state from the redirect page.\n` +
           `3. Click *Complete Authorization* below to enter them.`
@@ -100,7 +105,7 @@ async function initiateOAuthFlow(toolName: string, serverUrl: string): Promise<O
     return {
       text:
         `OAuth flow failed for \`${toolName}\`: ${msg}\n` +
-        `_If the provider doesn't support dynamic client registration, register a client with the provider manually, then run \`tool set-client ${toolName} <client-id> [client-secret]\` and \`tool auth ${toolName}\`._`,
+        `_If the provider requires manual registration, register a client and DM me \`tool set-client ${toolName} <client-id> [client-secret]\` followed by \`tool auth ${toolName}\`._`,
       failed: true,
     };
   }
@@ -158,6 +163,7 @@ export async function advanceToolAdd(
   text: string,
   client: WebClient,
   threadTs: string,
+  eventTs: string,
 ): Promise<string | null> {
   cleanExpired();
   const key = stateKey(channelId, userId);
@@ -166,6 +172,11 @@ export async function advanceToolAdd(
 
   const input = text.trim();
   if (!input) return null;
+  markSetupMessage(channelId, eventTs);
+  if (getToolFromDb(state.name)?.revision !== state.revision) {
+    addStates.delete(key);
+    return "That registration changed while you were answering. Check `tool list` before continuing.";
+  }
 
   // Refresh TTL on each interaction
   state.expiresAt = Date.now() + STATE_TTL_MS;
@@ -215,6 +226,7 @@ export async function advanceToolAdd(
           authType: "oauth",
         };
         upsertTool(opts);
+        state.revision = getToolFromDb(state.name)!.revision;
 
         // Initiate OAuth flow and post message with button
         await client.chat.postMessage({
@@ -222,9 +234,17 @@ export async function advanceToolAdd(
           thread_ts: threadTs,
           text: `Tool \`${state.name}\` registered (OAuth).`,
         });
+        if (getToolFromDb(state.name)?.revision !== state.revision) {
+          addStates.delete(key);
+          return "The tool changed. Check `tool list` before continuing.";
+        }
         const result = await initiateOAuthFlow(state.name, state.mcpUrl!);
         if (result.failed) {
-          // Likely no dynamic client registration — ask for pre-registered credentials.
+          // Keep a bare client secret out of a shared thread.
+          if (!channelId.startsWith("D")) {
+            addStates.delete(key);
+            return `Automatic registration failed. In a DM with me, run \`tool set-client ${state.name} <client-id> [client-secret]\` followed by \`tool auth ${state.name}\`.`;
+          }
           state.step = "oauth_client";
           return (
             `Automatic client registration failed:\n> ${result.text.split("\n")[0]}\n` +
@@ -248,10 +268,7 @@ export async function advanceToolAdd(
       };
       upsertTool(opts);
       addStates.delete(key);
-      return (
-        `Tool \`${state.name}\` registered.\n` +
-        `Run \`tool set-key ${state.name} <api-key>\` to configure the API key.`
-      );
+      return requestToolKey(state.name);
     }
     case "oauth_client": {
       if (/^cancel$/i.test(input)) {
@@ -312,12 +329,7 @@ export async function advanceToolAdd(
       };
       upsertTool(opts);
       addStates.delete(key);
-      if (needsKey) {
-        return (
-          `Tool \`${state.name}\` registered.\n` +
-          `Run \`tool set-key ${state.name} <api-key>\` to configure the API key.`
-        );
-      }
+      if (needsKey) return requestToolKey(state.name);
       restartServer();
       return `Tool \`${state.name}\` registered. _Reconfiguring..._`;
     }
@@ -340,24 +352,23 @@ export async function completeOAuthExchange(
   threadTs: string,
 ): Promise<void> {
   const tool = getToolFromDb(toolName);
-  if (!tool?.mcp_url) {
+  if (!tool?.enabled || !tool.mcp_url || tool.auth_type !== "oauth") {
     await client.chat.postMessage({
       channel: channelId,
       thread_ts: threadTs,
-      text: `Tool \`${toolName}\` not found or has no MCP URL.`,
+      text: `Tool \`${toolName}\` is unavailable for OAuth.`,
     });
     return;
   }
 
-  const provider = new MCPOAuthProvider(toolName);
-
-  // Look up the PKCE code_verifier from the pending state
-  if (oauthState) {
-    const pending = MCPOAuthProvider.findByOAuthState(oauthState);
-    if (pending?.codeVerifier) {
-      provider.setCodeVerifierOverride(pending.codeVerifier);
-    }
+  const verifier = takeOAuthVerifier(toolName, oauthState);
+  if (!verifier) {
+    await client.chat.postMessage({ channel: channelId, thread_ts: threadTs,
+      text: `No matching pending login for \`${toolName}\`. Check the state or run \`tool auth ${toolName}\` again.` });
+    return;
   }
+  const provider = new MCPOAuthProvider(toolName);
+  provider.setCodeVerifierOverride(verifier);
 
   try {
     await auth(provider, {
@@ -375,9 +386,9 @@ export async function completeOAuthExchange(
     await client.chat.postMessage({
       channel: channelId,
       thread_ts: threadTs,
-      text: `Tool \`${toolName}\` authorized. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_`,
+      text: `Tool \`${toolName}\` authorized. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`,
       blocks: [
-        { type: "section", text: { type: "mrkdwn", text: `Tool \`${toolName}\` authorized. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_\nPick which of its tools to expose:` } },
+        { type: "section", text: { type: "mrkdwn", text: `Tool \`${toolName}\` authorized. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_\nPick which of its tools to expose:` } },
         configureButtonBlock(toolName),
       ],
     });
@@ -393,7 +404,7 @@ export async function completeOAuthExchange(
 
 /**
  * Handle `tool <subcommand>` commands from Slack.
- * Returns a reply string (possibly async due to restart), or null if not a tool command.
+ * Returns a reply string, or null if the command already replied or did not match.
  *
  * Pass the WebClient + channel so we can post restart status messages.
  */
@@ -415,8 +426,10 @@ export async function handleToolCommand(
     if (tools.length === 0) {
       return "No tools registered. Use `tool add <name>` to add one.";
     }
+    const admin = hasRole(userId, "admin");
+    const heading = "*Registered tools*\nEach server's credentials are shared wherever it is enabled, even when you connect it in a DM.";
     const blocks: KnownBlock[] = [
-      { type: "section", text: { type: "mrkdwn", text: "*Registered tools:*" } },
+      { type: "section", text: { type: "mrkdwn", text: heading } },
     ];
     for (const t of tools) {
       let authBadge: string;
@@ -424,23 +437,26 @@ export async function handleToolCommand(
       if (t.auth_type === "oauth") {
         authed = isOAuthToolActive(t.name);
         authBadge = authed ? "oauth: \u2713" : "oauth: \u2717";
+      } else if (t.mcp_type === "local" && !t.mcp_env_passthrough) {
+        authed = true;
+        authBadge = "local, no key required";
       } else {
-        authed = !!(t.encrypted_key || (t.env_var && process.env[t.env_var!]));
+        authed = hasRequiredToolKey(t, t.encrypted_key || (t.env_var ? process.env[t.env_var] : undefined));
         authBadge = authed ? "key: \u2713" : "key: \u2717";
       }
       const statusBadge = t.enabled ? "enabled" : "disabled";
       const allowed = parseAllowedTools(t.allowed_tools);
-      const toolsBadge = allowed.length > 0 ? ` [tools: ${allowed.join(", ")}]` : " [tools: all]";
+      const toolsBadge = allowed === null ? " [tools: all]" : ` [tools: ${allowed.join(", ") || "none"}]`;
       const line = `\u2022 \`${t.name}\` \u2014 ${t.description} [${authBadge}] [${statusBadge}]${toolsBadge}`;
       // Only enabled + authenticated servers can be introspected for their tool list.
-      const canConfigure = t.enabled && authed;
+      const canConfigure = t.enabled && authed && admin;
       blocks.push({
         type: "section",
         text: { type: "mrkdwn", text: line },
         ...(canConfigure ? { accessory: { type: "button", text: { type: "plain_text", text: "Configure tools" }, action_id: Action.TOOL_CONFIGURE, value: t.name } } : {}),
       });
     }
-    await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: "Registered tools", blocks });
+    await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: heading, blocks });
     return null;
   }
 
@@ -448,6 +464,9 @@ export async function handleToolCommand(
   const addMatch = sub.match(/^add\s+(\S+)$/i);
   if (addMatch) {
     const name = addMatch[1].toLowerCase();
+    if (["knowledge", "scheduler", "none"].includes(name) || name.includes(",")) {
+      return "Choose another server name. The built-in names, `none` and commas are reserved.";
+    }
     if (getToolFromDb(name)) {
       return `Tool \`${name}\` already exists. Use \`tool remove ${name}\` first to re-register.`;
     }
@@ -458,7 +477,7 @@ export async function handleToolCommand(
       expiresAt: Date.now() + STATE_TTL_MS,
     });
     return (
-      `Setting up *${name}*. I'll ask a few questions.\n` +
+      `Setting up *${name}*. This registration is shared. Keep credentials out of channels.\n` +
       `What does this tool do? (short description)`
     );
   }
@@ -520,7 +539,7 @@ export async function handleToolCommand(
     );
   }
 
-  // ── tool allow <name> <tool1,tool2,... | all> ──
+  // ── tool allow <name> <tool1,tool2,... | all | none> ──
   // Global per-server tool allowlist (applies everywhere the server is enabled;
   // NOT per-channel). `all`/`*` clears it so every tool is available.
   const allowMatch = sub.match(/^allow\s+(\S+)\s+(.+)$/i);
@@ -530,16 +549,21 @@ export async function handleToolCommand(
     const tool = getToolFromDb(name);
     if (!tool) return `Tool \`${name}\` not found.`;
 
-    if (/^(all|\*|none|clear)$/i.test(spec)) {
+    if (/^(all|\*|clear)$/i.test(spec)) {
       setToolAllowedTools(name, null);
       if (tool.enabled) {
         await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: `All tools re-enabled for \`${name}\`. _Reconfiguring..._` });
         const elapsed = await restartServer();
-        return `\`${name}\` now exposes all its tools. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_`;
+        return `\`${name}\` now exposes all its tools. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
       }
       return `\`${name}\` now exposes all its tools (allowlist cleared).`;
     }
 
+    if (/^none$/i.test(spec)) {
+      setToolAllowedTools(name, []);
+      if (tool.enabled) await restartServer();
+      return `\`${name}\` now exposes no tools.`;
+    }
     const list = spec.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
     if (list.length === 0) return "Provide tool names, e.g. `tool allow slack search,list_channels` (or `all` to reset).";
     setToolAllowedTools(name, list);
@@ -547,7 +571,7 @@ export async function handleToolCommand(
     if (tool.enabled) {
       await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: `Restricting \`${name}\` to ${list.length} tool${list.length === 1 ? "" : "s"}. _Reconfiguring..._` });
       const elapsed = await restartServer();
-      return `\`${name}\` now exposes only: ${shown}. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_`;
+      return `\`${name}\` now exposes only: ${shown}. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
     }
     return `\`${name}\` allowlist set to: ${shown}. (Enable the tool to apply.)`;
   }
@@ -571,7 +595,7 @@ export async function handleToolCommand(
 
     const wasActive = tool.auth_type === "oauth"
       ? isOAuthToolActive(name)
-      : isToolActive(tool, getToolKey(tool));
+      : isToolActive(tool);
     removeTool(name);
 
     if (wasActive) {
@@ -581,7 +605,7 @@ export async function handleToolCommand(
         text: `Tool \`${name}\` removed. _Reconfiguring... this takes a few seconds._`,
       });
       const elapsed = await restartServer();
-      return `Tools updated. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_`;
+      return `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
     }
 
     return `Tool \`${name}\` removed.`;
@@ -610,9 +634,9 @@ export async function handleToolCommand(
       await client.chat.postMessage({
         channel: channelId,
         thread_ts: threadTs,
-        text: `Tools updated. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_`,
+        text: `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`,
         blocks: [
-          { type: "section", text: { type: "mrkdwn", text: `Tools updated. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_\nPick which of \`${name}\`'s tools to expose:` } },
+          { type: "section", text: { type: "mrkdwn", text: `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_\nPick which of \`${name}\`'s tools to expose:` } },
           configureButtonBlock(name),
         ],
       });
@@ -632,14 +656,14 @@ export async function handleToolCommand(
 
     setToolEnabled(name, true);
 
-    if (isToolActive({ ...tool, enabled: 1 }, getToolKey(tool))) {
+    if (isToolActive({ ...tool, enabled: 1 })) {
       await client.chat.postMessage({
         channel: channelId,
         thread_ts: threadTs,
         text: `Tool \`${name}\` enabled. _Reconfiguring... this takes a few seconds._`,
       });
       const elapsed = await restartServer();
-      return `Tools updated. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_`;
+      return `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
     }
 
     return `Tool \`${name}\` enabled. (No API key set — run \`tool set-key ${name} <key>\` to activate.)`;
@@ -655,14 +679,14 @@ export async function handleToolCommand(
 
     setToolEnabled(name, false);
 
-    if (isToolActive(tool, getToolKey(tool))) {
+    if (isToolActive(tool)) {
       await client.chat.postMessage({
         channel: channelId,
         thread_ts: threadTs,
         text: `Tool \`${name}\` disabled. _Reconfiguring... this takes a few seconds._`,
       });
       const elapsed = await restartServer();
-      return `Tools updated. OpenCode restarted. _(took ${elapsed.toFixed(1)}s)_`;
+      return `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
     }
 
     return `Tool \`${name}\` disabled.`;
@@ -675,7 +699,7 @@ export async function handleToolCommand(
     "\u2022 `tool remove <name>` \u2014 remove a tool",
     "\u2022 `tool set-key <name> <key>` \u2014 set the API key for a tool",
     "\u2022 `tool auth <name> [--public]` \u2014 start/re-start the OAuth flow; `--public` registers a public/PKCE-only client (no secret)",
-    "\u2022 `tool allow <name> <tool1,tool2,\u2026 | all>` \u2014 restrict the server to specific MCP tools (global; `all` re-enables everything)",
+    "\u2022 `tool allow <name> <tool1,tool2,\u2026 | all | none>` \u2014 restrict the server to specific MCP tools (global; `all` re-enables everything)",
     "\u2022 `tool set-client <name> <client-id> [client-secret]` \u2014 set pre-registered OAuth client credentials (omit the secret for a public/PKCE-only client)",
     "\u2022 `tool auth-code <name> <code> <state>` \u2014 complete OAuth with authorization code + state",
     "\u2022 `tool enable <name>` \u2014 enable a disabled tool",

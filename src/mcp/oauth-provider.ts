@@ -10,22 +10,13 @@ import {
   getOAuthState,
   upsertOAuthTokens,
   upsertOAuthClientInfo,
-  upsertOAuthCodeVerifier,
   savePendingOAuthState,
-  findAndDeletePendingOAuthState,
+  getToolFromDb,
   clearOAuthState,
   clearOAuthTokens,
 } from "../sessions.js";
 
-/**
- * Static landing page served as a data URI.
- * The OAuth provider redirects here with ?code=...&state=...
- * The page extracts the code and tells the admin to paste it in Slack.
- *
- * We use `urn:ietf:wg:oauth:2.0:oob` as the redirect — some providers
- * support it natively. For providers that require a real URL, set
- * OAUTH_REDIRECT_URI to a hosted static page that does the same thing.
- */
+/** The configured page displays the code and state to paste into Slack. */
 const DEFAULT_REDIRECT_URI = process.env.OAUTH_REDIRECT_URI ?? "http://localhost:3456/oauth/callback";
 
 /**
@@ -40,6 +31,7 @@ const DEFAULT_REDIRECT_URI = process.env.OAUTH_REDIRECT_URI ?? "http://localhost
 export class MCPOAuthProvider implements OAuthClientProvider {
   readonly toolName: string;
   private redirectUri: string;
+  private readonly revision: string | undefined;
   private lastGeneratedState: string | null = null;
 
   /** Set externally to surface auth URLs to the caller (e.g. Slack) */
@@ -47,7 +39,16 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 
   constructor(toolName: string, redirectUri?: string) {
     this.toolName = toolName;
+    this.revision = getToolFromDb(toolName)?.revision;
     this.redirectUri = redirectUri ?? DEFAULT_REDIRECT_URI;
+  }
+
+  /** An async login or refresh can outlive removal and re-registration under the same name. */
+  private checkRegistration() {
+    const current = getToolFromDb(this.toolName);
+    if (!current?.enabled || current.auth_type !== "oauth" || current.revision !== this.revision) {
+      throw new Error("MCP registration changed. Start authorization again.");
+    }
   }
 
   get redirectUrl(): string {
@@ -72,6 +73,7 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
+    this.checkRegistration();
     const row = getOAuthState(this.toolName);
     if (!row?.client_id) return undefined;
 
@@ -80,6 +82,7 @@ export class MCPOAuthProvider implements OAuthClientProvider {
     const isPublic = !!row.oauth_public || !row.client_secret;
     return {
       client_id: row.client_id,
+      issuer: row.client_issuer ?? undefined,
       client_secret: row.client_secret ?? undefined,
       client_id_issued_at: row.client_id_issued_at ?? undefined,
       client_secret_expires_at: row.client_secret_expires_at ?? undefined,
@@ -88,12 +91,16 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async saveClientInformation(info: OAuthClientInformationMixed): Promise<void> {
+    this.checkRegistration();
     const clientSecret = "client_secret" in info ? (info.client_secret as string) : null;
     // A registration that returns no secret is a public/PKCE client — or preserve
     // an explicit public flag set before DCR.
-    const isPublic = !clientSecret || !!getOAuthState(this.toolName)?.oauth_public;
+    const current = getOAuthState(this.toolName);
+    const isPublic = !clientSecret || !!current?.oauth_public;
     upsertOAuthClientInfo(this.toolName, {
       clientId: info.client_id,
+      issuer: info.issuer,
+      manual: current?.client_id === info.client_id && !!current.client_manual,
       clientSecret,
       clientIdIssuedAt: "client_id_issued_at" in info ? (info.client_id_issued_at as number) : null,
       clientSecretExpiresAt:
@@ -103,6 +110,7 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async tokens(): Promise<OAuthTokens | undefined> {
+    this.checkRegistration();
     const row = getOAuthState(this.toolName);
     if (!row?.access_token) return undefined;
 
@@ -113,6 +121,7 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 
     return {
       access_token: accessToken,
+      issuer: row.token_issuer ?? undefined,
       refresh_token: refreshToken,
       token_type: "bearer",
       expires_in: row.expiry_date
@@ -122,13 +131,15 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    const expiryDate = tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : null;
+    this.checkRegistration();
+    const expiryDate = tokens.expires_in == null ? null : Date.now() + tokens.expires_in * 1000;
 
     const encAccess = encrypt(tokens.access_token);
     const encRefresh = tokens.refresh_token ? encrypt(tokens.refresh_token) : null;
 
     upsertOAuthTokens(this.toolName, {
       accessToken: encAccess.ciphertext,
+      issuer: tokens.issuer,
       accessTokenIv: encAccess.iv,
       accessTokenTag: encAccess.tag,
       refreshToken: encRefresh?.ciphertext,
@@ -141,7 +152,7 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
-    console.log(`[mcp-oauth:${this.toolName}] redirectToAuthorization: ${authorizationUrl}`);
+    this.checkRegistration();
     if (this.onAuthRedirect) {
       this.onAuthRedirect(this.toolName, authorizationUrl);
     } else {
@@ -150,17 +161,9 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async saveCodeVerifier(codeVerifier: string): Promise<void> {
-    // Save to main table as fallback
-    upsertOAuthCodeVerifier(this.toolName, codeVerifier);
-
-    // Save verifier alongside its state in the pending table
-    if (this.lastGeneratedState) {
-      savePendingOAuthState(this.lastGeneratedState, this.toolName, codeVerifier);
-    }
-  }
-
-  async saveOAuthState(state: string): Promise<void> {
-    savePendingOAuthState(state, this.toolName);
+    this.checkRegistration();
+    if (!this.lastGeneratedState) throw new Error("Missing MCP authorization state");
+    savePendingOAuthState(this.lastGeneratedState, this.toolName, codeVerifier);
   }
 
   /** Override the verifier returned by codeVerifier() for a specific callback flow */
@@ -171,18 +174,19 @@ export class MCPOAuthProvider implements OAuthClientProvider {
   }
 
   async codeVerifier(): Promise<string> {
+    this.checkRegistration();
     if (this.overrideCodeVerifier) {
       const v = this.overrideCodeVerifier;
       this.overrideCodeVerifier = null;
       return v;
     }
-    const row = getOAuthState(this.toolName);
-    return row?.code_verifier ?? "";
+    throw new Error("Missing pending MCP authorization");
   }
 
   async invalidateCredentials(
     scope: "all" | "client" | "tokens" | "verifier" | "discovery",
   ): Promise<void> {
+    this.checkRegistration();
     if (scope === "all") {
       // Preserve manually configured client credentials — only DCR-registered
       // clients should be discarded for re-registration.
@@ -195,14 +199,5 @@ export class MCPOAuthProvider implements OAuthClientProvider {
     } else if (scope === "tokens") {
       clearOAuthTokens(this.toolName);
     }
-  }
-
-  /**
-   * Look up a pending OAuth state and delete it (consume once).
-   */
-  static findByOAuthState(
-    state: string,
-  ): { toolName: string; codeVerifier: string | null } | null {
-    return findAndDeletePendingOAuthState(state);
   }
 }

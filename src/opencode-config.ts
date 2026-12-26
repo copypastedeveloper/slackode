@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { getEnabledTools, getToolKey, getOAuthAccessToken, parseAllowedTools } from "./sessions.js";
+import { getEnabledTools, getToolKey, hasRequiredToolKey, parseAllowedTools } from "./sessions.js";
 import { ensureFreshToken } from "./mcp/oauth-refresh.js";
 import { setActiveTools } from "./active-tools.js";
 import { listSurfaces } from "./surfaces/registry.js";
 import { NO_SCHEDULER_AGENT } from "./constants.js";
+import { opusModels } from "./agents/provider.js";
 
 /** Path to the pristine base config (without MCP injections). */
 const BASE_CONFIG_PATH = process.env.BASE_CONFIG_PATH ?? "/app/opencode.json";
@@ -32,10 +33,19 @@ export async function writeOpencodeConfig(repoDir: string, mode: ConfigMode = "q
   // variant — unattended recipes don't need the flagship thinking hard.
   // Unset = inherit config.model at its default variant.
   const jobsModel = process.env.JOBS_MODEL;
+  const jobTarget = jobsModel?.includes("/") ? jobsModel : `${provider}/${jobsModel ?? model}`;
+  for (const target of [config.model, jobTarget]) {
+    if (!target.startsWith("amazon-bedrock/")) continue;
+    const models = opusModels(target.slice("amazon-bedrock/".length));
+    if (!Object.keys(models).length) continue;
+    config.provider ??= {};
+    const bedrock = config.provider["amazon-bedrock"] ??= {};
+    bedrock.models = { ...models, ...bedrock.models };
+  }
   const jobsVariant = process.env.JOBS_VARIANT; // minimal | low | medium | high
   if (config.agent?.job) {
     if (jobsModel) {
-      config.agent.job.model = jobsModel.includes("/") ? jobsModel : `${provider}/${jobsModel}`;
+      config.agent.job.model = jobTarget;
     }
     if (jobsVariant) {
       config.agent.job.variant = jobsVariant;
@@ -70,6 +80,7 @@ export async function writeOpencodeConfig(repoDir: string, mode: ConfigMode = "q
   const enabled: string[] = [];
 
   for (const tool of tools) {
+    if (parseAllowedTools(tool.allowed_tools)?.length === 0) continue;
     let key: string | undefined;
 
     if (tool.auth_type === "oauth") {
@@ -81,8 +92,7 @@ export async function writeOpencodeConfig(repoDir: string, mode: ConfigMode = "q
       }
     } else {
       key = getToolKey(tool);
-      // Remote tools with api_key auth require a key — skip if missing.
-      if (tool.mcp_type === "remote" && !key) {
+      if (!hasRequiredToolKey(tool, key)) {
         console.log(`[config] ${tool.name} skipped (no API key set).`);
         continue;
       }
@@ -168,8 +178,8 @@ export async function writeOpencodeConfig(repoDir: string, mode: ConfigMode = "q
 
   setActiveTools(enabled);
 
-  // Per-server tool allowlists: name -> allowed tool names/globs (empty = all).
-  const allowMap = new Map<string, string[]>();
+  // Per-server tool allowlists: name -> allowed tool names/globs (null = all).
+  const allowMap = new Map<string, string[] | null>();
   for (const t of tools) allowMap.set(t.name, parseAllowedTools(t.allowed_tools));
 
   // Add the tool-enable keys for one MCP server to an agent's tool overrides.
@@ -178,11 +188,11 @@ export async function writeOpencodeConfig(repoDir: string, mode: ConfigMode = "q
   // disables the rest, and opencode's last-matching-rule-wins means the
   // agent's specific `true` re-enables just those.
   const addToolEnables = (overrides: Record<string, boolean>, name: string): void => {
-    const allowed = allowMap.get(name) ?? [];
-    if (allowed.length === 0) {
+    const allowed = allowMap.get(name);
+    if (allowed === null) {
       overrides[`${name}*`] = true;
     } else {
-      for (const tool of allowed) {
+      for (const tool of allowed ?? []) {
         overrides[tool.startsWith(`${name}_`) ? tool : `${name}_${tool}`] = true;
       }
     }
