@@ -1,7 +1,28 @@
 import { createOpencodeClient, type Event, type OpencodeClient } from "@opencode-ai/sdk";
-import { autoAllowPermission } from "./opencode.js";
+import type { ProgressCallback } from "./agents/client.js";
 
-export type ProgressCallback = (text: string) => void;
+/**
+ * Auto-allow a permission prompt so the session doesn't hang.
+ * Shared by Q&A, context-gen, and coding session SSE loops.
+ */
+async function autoAllowPermission(
+  sseClient: OpencodeClient,
+  sessionId: string,
+  perm: { id: string; type?: string; pattern?: unknown; title?: string },
+): Promise<void> {
+  console.warn(
+    `[opencode] Permission prompt blocked session ${sessionId}: ` +
+    `type=${perm.type} pattern=${JSON.stringify(perm.pattern)}${perm.title ? ` title="${perm.title}"` : ""} — auto-allowing`,
+  );
+  try {
+    await sseClient.postSessionIdPermissionsPermissionId({
+      path: { id: sessionId, permissionID: perm.id },
+      body: { response: "once" },
+    });
+  } catch (err) {
+    console.error(`[opencode] Failed to auto-allow permission ${perm.id}:`, err);
+  }
+}
 
 /**
  * Open a fresh SSE subscription against an OpenCode server. Returned to the caller
@@ -44,7 +65,7 @@ export interface StreamAnswerOpts {
   stream: AsyncIterableIterator<Event> & { return: (value?: unknown) => Promise<IteratorResult<Event>> };
   /** Optional progress callback fired as text/tool updates arrive. */
   onProgress?: ProgressCallback;
-  /** Optional abort signal — when fired, the stream terminates and throws "Session aborted". */
+  /** Abort stops streaming and returns the measurements observed before cancellation. */
   abortSignal?: AbortSignal;
   /**
    * Optional mutable deadline. When Date.now() passes budget.deadlineAt the turn
@@ -52,6 +73,9 @@ export interface StreamAnswerOpts {
    * the turn runs (the "keep waiting" button). Defaults to start + 10 minutes.
    */
   budget?: { deadlineAt: number };
+  /** File-producing jobs wait for session.idle even after a stop or compaction.
+   * Their existing hard deadline also covers long tool calls. */
+  waitForIdle?: boolean;
 }
 
 /** Snapshot of everything the streaming loop observed, used by analytics + the empty-answer debug log. */
@@ -59,6 +83,7 @@ export interface StreamDiag {
   durationMs: number;
   partCounts: Record<string, number>;
   stepStarts: number;
+  pricedSteps: number;
   stepFinishReasons: string[];
   toolsRunning: number;
   toolsCompleted: number;
@@ -68,6 +93,7 @@ export interface StreamDiag {
   textPartsRejectedNoActiveMessage: number;
   textPartsRejectedMessageIdMismatch: number;
   sessionIdleReceived: boolean;
+  sessionError: boolean;
   timeoutFired: boolean;
   terminateReason: "" | "timeout" | "idle";
   abortReceived: boolean;
@@ -93,6 +119,8 @@ export interface UsageTotals {
 }
 
 export interface StreamResult {
+  /** Only attribute a turn to one model if the assistant events agree. */
+  modelKey?: string;
   /** Assistant text accepted from the stream. Empty string if the model produced nothing. */
   text: string;
   /** True if a compaction event was observed during this stream. */
@@ -105,6 +133,27 @@ export interface StreamResult {
   skillsUsed: string[];
   /** Summed usage across step-finish events. Zero on providers/versions that don't report it. */
   usage: UsageTotals;
+}
+
+/** A timeout recovery is a second request within the same recorded turn. */
+export function streamMetrics(first: StreamResult, recovery?: StreamResult) {
+  const usage = { ...first.usage };
+  const calls = new Map(first.toolsUsed.map(tool => [tool.name, tool.calls]));
+  if (recovery) {
+    for (const key of Object.keys(usage) as (keyof UsageTotals)[]) usage[key] += recovery.usage[key];
+    for (const tool of recovery.toolsUsed) calls.set(tool.name, (calls.get(tool.name) ?? 0) + tool.calls);
+  }
+  const partial = ({ diag }: StreamResult) => diag.pricedSteps < Math.max(diag.stepStarts, diag.stepFinishReasons.length);
+  return {
+    ...usage,
+    incompleteUsage: partial(first) || !!recovery && partial(recovery),
+    modelKey: !recovery || first.modelKey === recovery.modelKey ? first.modelKey : undefined,
+    toolsUsed: Array.from(calls, ([name, count]) => ({ name, calls: count })),
+    skillsUsed: [...new Set([...first.skillsUsed, ...recovery?.skillsUsed ?? []])],
+    stepCount: first.diag.stepStarts + (recovery?.diag.stepStarts ?? 0),
+    durationMs: first.diag.durationMs + (recovery?.diag.durationMs ?? 0),
+    compacted: first.compacted || !!recovery?.compacted,
+  };
 }
 
 /**
@@ -192,8 +241,7 @@ function extractSkillName(part: unknown): string | undefined {
  *   on `stream.next()` and never re-check `done`.
  * - Tracking tools and skills the agent invoked for downstream analytics.
  *
- * Returns even on abort/watchdog/idle — caller decides how to surface that.
- * Throws ONLY when abortSignal fires (matching the prior askQuestion contract).
+ * Returns even on abort/watchdog/idle so askQuestion can record the observed usage.
  */
 export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult> {
   const { sessionId, sseClient, stream, onProgress, abortSignal } = opts;
@@ -201,6 +249,9 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
   let latestText = "";
   const activeTools: Map<string, string> = new Map();
   const toolCallCounts: Map<string, number> = new Map();
+  const countedCalls = new Set<string>();
+  const countedSteps = new Set<string>();
+  const models = new Set<string>();
   const skillsActivated: Set<string> = new Set();
   const usage: UsageTotals = {
     inputTokens: 0, outputTokens: 0, reasoningTokens: 0,
@@ -218,6 +269,7 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
     durationMs: 0,
     partCounts: {},
     stepStarts: 0,
+    pricedSteps: 0,
     stepFinishReasons: [],
     toolsRunning: 0,
     toolsCompleted: 0,
@@ -227,6 +279,7 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
     textPartsRejectedNoActiveMessage: 0,
     textPartsRejectedMessageIdMismatch: 0,
     sessionIdleReceived: false,
+    sessionError: false,
     timeoutFired: false,
     terminateReason: "",
     abortReceived: false,
@@ -257,11 +310,13 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
   const deadlineTimer = setInterval(() => {
     if (Date.now() >= budget.deadlineAt) terminate("timeout");
   }, 5_000);
-  let idleTimer: ReturnType<typeof setTimeout> = setTimeout(() => terminate("idle"), IDLE_MS);
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const resetIdle = (): void => {
+    if (opts.waitForIdle) return;
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => terminate("idle"), IDLE_MS);
   };
+  resetIdle();
   let postAnswerTimeout: ReturnType<typeof setTimeout> | undefined;
 
   try {
@@ -276,16 +331,19 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
       const evt = event as Event;
 
       if (evt.type === "message.updated") {
-        const info = (evt.properties as { info?: { sessionID?: string; role?: string; id?: string } }).info;
+        const info = evt.properties.info;
         if (info?.sessionID !== sessionId) continue;
         if (info.role === "user" && info.id) userMessageId = info.id;
-        else if (info.role === "assistant" && info.id) assistantMessageId = info.id;
+        else if (info.role === "assistant" && info.id) {
+          assistantMessageId = info.id;
+          if (info.providerID && info.modelID) models.add(info.providerID + "/" + info.modelID);
+        }
       } else if (evt.type === "message.part.updated") {
         const { part } = evt.properties;
         if (part.sessionID !== sessionId) continue;
         bumpPart(part.type);
 
-        if (answerCaptured) {
+        if (answerCaptured && !opts.waitForIdle) {
           if (part.type === "compaction") {
             compacted = true;
             diag.compactions++;
@@ -295,6 +353,11 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
           continue;
         }
 
+        // The server can re-emit a part as it updates. Bill each step once.
+        if ((part.type === "step-start" || part.type === "step-finish") && part.id) {
+          if (countedSteps.has(part.id)) continue;
+          countedSteps.add(part.id);
+        }
         if (part.type === "step-start") {
           assistantMessageId = (part as { messageID?: string }).messageID;
           diag.stepStarts++;
@@ -317,10 +380,14 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
           if (onProgress && latestText) onProgress(latestText);
         } else if (part.type === "tool") {
           const stateType = getToolStateType(part);
+          if ((stateType === "running" || stateType === "completed" || stateType === "error") &&
+              !countedCalls.has(part.callID)) {
+            countedCalls.add(part.callID);
+            toolCallCounts.set(part.tool, (toolCallCounts.get(part.tool) ?? 0) + 1);
+          }
           if (stateType === "running") {
             diag.toolsRunning++;
             activeTools.set(part.callID, part.tool);
-            toolCallCounts.set(part.tool, (toolCallCounts.get(part.tool) ?? 0) + 1);
             if (part.tool === "skill") {
               const skillName = extractSkillName(part);
               if (skillName) skillsActivated.add(skillName);
@@ -363,7 +430,10 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
             cost?: number;
             tokens?: { input?: number; output?: number; reasoning?: number; cache?: { read?: number; write?: number } };
           };
-          if (typeof usagePart.cost === "number") usage.costUsd += usagePart.cost;
+          if (typeof usagePart.cost === "number") {
+            usage.costUsd += usagePart.cost;
+            if (usagePart.cost > 0) diag.pricedSteps++;
+          }
           if (usagePart.tokens) {
             usage.inputTokens += usagePart.tokens.input ?? 0;
             usage.outputTokens += usagePart.tokens.output ?? 0;
@@ -380,7 +450,7 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
               continue;
             }
             answerCaptured = true;
-            postAnswerTimeout = setTimeout(() => { done = true; }, 30_000);
+            if (!opts.waitForIdle) postAnswerTimeout = setTimeout(() => { done = true; }, 30_000);
           } else if (reason === "tool-calls" && skipNextStop) {
             skipNextStop = false;
           }
@@ -388,8 +458,10 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
       } else if (evt.type === "permission.updated") {
         const perm = evt.properties;
         if (perm.sessionID === sessionId) {
-          await autoAllowPermission(sseClient, sessionId, perm, "opencode");
+          await autoAllowPermission(sseClient, sessionId, perm);
         }
+      } else if (evt.type === "session.error" && evt.properties.sessionID === sessionId) {
+        diag.sessionError = true;
       } else if (evt.type === "session.idle") {
         if (evt.properties.sessionID === sessionId) {
           diag.sessionIdleReceived = true;
@@ -410,18 +482,15 @@ export async function streamAnswer(opts: StreamAnswerOpts): Promise<StreamResult
   diag.answerCaptured = answerCaptured;
   diag.skipNextStop = skipNextStop;
 
+  if (abortSignal?.aborted) diag.abortReceived = true;
   logTiming(sessionId, diag);
-
-  if (abortSignal?.aborted) {
-    diag.abortReceived = true;
-    throw new Error("Session aborted");
-  }
 
   const toolsUsed = [...toolCallCounts.entries()]
     .map(([name, calls]) => ({ name, calls }))
     .sort((a, b) => b.calls - a.calls);
 
   return {
+    modelKey: models.size === 1 ? models.values().next().value : undefined,
     text: latestText,
     compacted,
     diag,

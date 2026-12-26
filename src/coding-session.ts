@@ -1,5 +1,6 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import {
   createOpencodeClient,
@@ -9,8 +10,7 @@ import {
   getCodingSession, saveCodingSession, updateCodingSessionStatus,
   updateCodingSessionOpencode, touchCodingSession, deleteCodingSession,
   getActiveCodingSessions, getIdleCodingSessions, getEnabledRepos,
-  getRepo, SessionStatus, getUserGithubPAT,
-  type CodingSessionRow,
+  getRepo, SessionStatus, LIVE_STATUSES,
 } from "./sessions.js";
 import { writeOpencodeConfig } from "./opencode-config.js";
 import {
@@ -18,15 +18,19 @@ import {
   BOT_MANAGED_PATHS, INTERNAL_AGENT_NAMES, INTERNAL_AGENT_PREFIX,
   REQUEST_TIMEOUT_MS, waitForHealth,
 } from "./constants.js";
-import { resolveRepoForChannel } from "./repo-manager.js";
-import { writeSkillManifest } from "./skill-manifest.js";
-import {
-  askQuestion, buildCodingContextPrefix, buildPlanningContextPrefix,
-  type AskResult, type ProgressCallback,
-} from "./opencode.js";
-import { buildPrefix } from "./context-prefix.js";
+import { otherRepositories, resolveRepoForChannel } from "./repo-manager.js";
+import { cleanRepoConfig, removeLegacySkillIndex } from "./repo-config.js";
+import { askQuestion, type AskResult, type ProgressCallback } from "./agents/client.js";
 import type { ConversationContext } from "./conversation-context.js";
 import type { ConvertedFile } from "./attachments.js";
+import { bindingFor, isHarness, newHarnessSession, runtimeFor } from "./agents/runtime.js";
+import { repoAgents } from "./agents/guidance.js";
+import { beginCodingDraft, checkDraftKey, draftRecoveryEnabled, restoreCodingDraft, suspendCodingDraft,
+  type DraftOwner } from "./agents/coding-drafts.js";
+import type { SlackIdentity } from "./db/slack-threads.js";
+import { reconcileCodingCommand } from "./agents/coding-sandbox.js";
+import { removeSessionWorktree } from "./worktrees.js";
+import { publishCodingPR } from "./coding-pr.js";
 
 const MAX_CODING_SESSIONS = parseInt(process.env.MAX_CODING_SESSIONS ?? "10", 10);
 const IDLE_TIMEOUT_SECONDS = 30 * 60; // 30 minutes
@@ -63,6 +67,22 @@ function freePort(port: number): void {
 const serverProcesses = new Map<string, ChildProcess>(); // threadKey -> process
 const sessionClients = new Map<string, OpencodeClient>(); // threadKey -> client
 const sessionAbortControllers = new Map<string, AbortController>(); // threadKey -> abort controller
+const busy = new WeakMap<AbortController, "turn" | "pr">();
+
+async function withCodingSession<T>(
+  thread: string, action: "turn" | "pr", run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = sessionAbortControllers.get(thread);
+  if (!controller || controller.signal.aborted) throw new Error("Session aborted");
+  if (busy.has(controller)) throw new Error("A coding turn or PR is already in progress. Try again when it finishes.");
+  busy.set(controller, action);
+  try {
+    touchCodingSession(thread);
+    return await run(controller.signal);
+  } finally {
+    busy.delete(controller);
+  }
+}
 
 /**
  * Active coding session info returned to callers.
@@ -78,7 +98,7 @@ export interface CodingSession {
   /** OpenCode agent to use (default "code", or a repo-provided agent name). */
   agent: string;
   status: string;
-  client: OpencodeClient;
+  client?: OpencodeClient;
   opencodeSessionId: string | null;
 }
 
@@ -87,11 +107,11 @@ export interface CodingSession {
  */
 export function getActiveCodingSession(threadKey: string): CodingSession | undefined {
   const row = getCodingSession(threadKey);
-  const liveStatuses: Set<string> = new Set(Object.values(SessionStatus));
-  if (!row || !liveStatuses.has(row.status)) return undefined;
+  if (!row || !LIVE_STATUSES.some(status => status === row.status)) return undefined;
 
   const client = sessionClients.get(threadKey);
-  if (!client) return undefined;
+  if (!client && !(row.opencode_session_id && isHarness(row.opencode_session_id)
+    && sessionAbortControllers.has(threadKey))) return undefined;
 
   return {
     threadKey: row.thread_key,
@@ -109,7 +129,7 @@ export function getActiveCodingSession(threadKey: string): CodingSession | undef
 }
 
 /**
- * Create a new coding session: worktree + dedicated OpenCode server.
+ * Provision a worktree and start a dedicated server only for OpenCode.
  */
 export async function createCodingSession(
   threadKey: string,
@@ -118,7 +138,15 @@ export async function createCodingSession(
   agent: string = "code",
   description?: string,
   repoNameOverride?: string,
+  installation?: SlackIdentity,
 ): Promise<CodingSession> {
+  await reconcileCodingCommand(threadKey);
+  if (getCodingSession(threadKey)) throw new Error("A coding session already exists for this thread.");
+  const harness = runtimeFor(channelId) === "harness";
+  if (harness && draftRecoveryEnabled()) {
+    checkDraftKey();
+    if (!installation?.teamId || !installation.botUserId) throw new Error("Slack installation unavailable");
+  }
   // Check session limit
   const active = getActiveCodingSessions();
   if (active.length >= MAX_CODING_SESSIONS) {
@@ -162,10 +190,15 @@ export async function createCodingSession(
         .slice(0, 40)
         .replace(/-$/, "")
     : shortTs;
-  const branch = `bot/${slug}-${shortTs.slice(-6)}`;
+  const candidate = `bot/${slug}-${shortTs.slice(-6)}`;
   const worktreeDir = path.join(repoDir, ".worktrees", shortTs);
 
-  // Ensure parent directory exists
+  // Reserve only a fresh direct child of the checkout's own worktree directory.
+  if (path.basename(worktreeDir) !== shortTs || shortTs === "." || shortTs === ".." ||
+      lstatSync(path.dirname(worktreeDir), { throwIfNoEntry: false })?.isSymbolicLink() ||
+      lstatSync(worktreeDir, { throwIfNoEntry: false })) {
+    throw new Error("The coding worktree location is unavailable.");
+  }
   mkdirSync(path.dirname(worktreeDir), { recursive: true });
 
   // Fetch latest from origin before creating worktree
@@ -183,51 +216,52 @@ export async function createCodingSession(
   // Determine the default branch to base from
   const defaultBranch = getDefaultBranch(repoDir);
 
-  // Create worktree with a new branch based on origin's default branch
-  execFileSync(
-    "git",
-    ["worktree", "add", "-b", branch, worktreeDir, `origin/${defaultBranch}`],
-    { cwd: repoDir, encoding: "utf-8", env: process.env, timeout: 30_000 },
-  );
-
-  console.log(`[coding] Worktree created: ${worktreeDir} (branch: ${branch})`);
-
-  // Clean repo agents/skills from the worktree (same as main repo)
-  cleanWorktreeAgents(worktreeDir);
-
-  // Copy .opencode/rules/ to worktree
-  const rulesDir = path.join(worktreeDir, ".opencode/rules");
-  mkdirSync(rulesDir, { recursive: true });
-  const sourceRules = path.join(repoDir, ".opencode/rules");
-  if (existsSync(sourceRules)) {
-    try {
-      execFileSync("cp", ["-r", sourceRules + "/.", rulesDir], { encoding: "utf-8" });
-    } catch {
-      // Non-fatal
-    }
-  }
-
+  // A retry can have the same description and timestamp. Preserve old local
+  // commits and remote PR branches even when their worktree has been removed.
+  const taken = execFileSync("git", [
+    "for-each-ref", "--count=1", "--format=%(refname)", "refs/heads/" + candidate, "refs/remotes/origin/" + candidate,
+  ], { cwd: repoDir, encoding: "utf8", timeout: 5000 }).trim();
+  const branch = taken ? candidate + "-" + randomUUID().slice(0, 8) : candidate;
+  const port = harness ? 0 : allocatePort();
+  // Persist the intended checkout before Git creates it. Startup can identify
+  // an interrupted provision without sweeping every directory under .worktrees.
   try {
-    writeSkillManifest(worktreeDir, { allowSkills: repoRow.allow_skills === 1 });
+    saveCodingSession({ threadKey, userId, channelId, repoName: repoRow.name, branch,
+      worktreePath: worktreeDir, port, agent });
   } catch (err) {
-    console.warn(`[coding] Skill manifest gen failed for ${worktreeDir}:`, err);
+    freePort(port);
+    throw err;
+  }
+  let created = false;
+  try {
+    execFileSync("git", ["worktree", "add", "-b", branch, worktreeDir, `origin/${defaultBranch}`],
+      { cwd: repoDir, encoding: "utf8", timeout: 30_000 });
+    created = true;
+    console.log(`[coding] Worktree created: ${worktreeDir} (branch: ${branch})`);
+    initializeWorktree(worktreeDir, repoDir);
+    if (!harness) await writeOpencodeConfig(worktreeDir, "code");
+  } catch (err) {
+    if (created) removeSessionWorktree(repoDir, { worktree_path: worktreeDir, branch });
+    freePort(port);
+    deleteCodingSession(threadKey);
+    throw err;
   }
 
-  // Allocate port and write code-mode config
-  const port = allocatePort();
-  await writeOpencodeConfig(worktreeDir, "code");
-
-  // Save to DB before starting server
-  saveCodingSession({
-    threadKey,
-    userId,
-    channelId,
-    repoName: repoRow.name,
-    branch,
-    worktreePath: worktreeDir,
-    port,
-    agent,
-  });
+  if (harness) {
+    const id = newHarnessSession("coding", channelId, threadKey);
+    updateCodingSessionOpencode(threadKey, id);
+    sessionAbortControllers.set(threadKey, new AbortController());
+    updateCodingSessionStatus(threadKey, SessionStatus.PLANNING);
+    if (draftRecoveryEnabled()) {
+      try {
+        beginCodingDraft(threadKey, installation!);
+      } catch {
+        await destroyCodingSession(threadKey);
+        throw new Error("Could not initialize encrypted coding recovery.");
+      }
+    }
+    return getActiveCodingSession(threadKey)!;
+  }
 
   // Start dedicated OpenCode server
   try {
@@ -270,7 +304,7 @@ export async function createCodingSession(
 }
 
 /**
- * Send a question/instruction to a coding session's dedicated OpenCode server.
+ * Send the next turn to the runtime that owns this coding session.
  */
 export async function askCodingQuestion(opts: {
   session: CodingSession;
@@ -279,17 +313,21 @@ export async function askCodingQuestion(opts: {
   onProgress?: ProgressCallback;
   files?: ConvertedFile[];
 }): Promise<AskResult> {
-  const { session, question, ctx, onProgress, files } = opts;
+  return withCodingSession(opts.session.threadKey, "turn", signal => runCodingTurn(opts, signal));
+}
 
-  touchCodingSession(session.threadKey);
+async function runCodingTurn(opts: Parameters<typeof askCodingQuestion>[0], signal: AbortSignal) {
+  const { session, question, ctx, onProgress, files } = opts;
 
   const serverUrl = `http://${HOSTNAME}:${session.port}`;
 
   // Create or reuse OpenCode session
   let sessionId = session.opencodeSessionId;
-  let isNew = false;
+  const harness = !!sessionId && isHarness(sessionId);
+  let isNew = harness && !bindingFor(sessionId!).committed;
 
   if (!sessionId) {
+    if (!session.client) throw new Error("Missing coding session client");
     const result = await session.client.session.create({
       body: { title: `Coding: ${session.threadKey}` },
     });
@@ -302,25 +340,14 @@ export async function askCodingQuestion(opts: {
     isNew = true;
   }
 
-  // Choose context prefix based on phase and agent type:
-  // - Planning phase: read-only instructions (investigate + produce plan)
-  // - Coding phase (built-in agent): full write instructions
-  // - Coding phase (repo agent): minimal prefix (agent's own instructions drive behavior)
-  const isBuiltinAgent = session.agent === "code";
-  const isPlanning = session.status === SessionStatus.PLANNING;
-
-  let contextPrefix: string;
-  if (isPlanning) {
-    contextPrefix = isBuiltinAgent
-      ? buildPlanningContextPrefix(ctx, isNew, session.repoName, session.worktreePath)
-      : buildPrefix({ ctx, isNew, mode: "minimal-planning", repoName: session.repoName });
-  } else if (isBuiltinAgent) {
-    contextPrefix = buildCodingContextPrefix(ctx, isNew, session.repoName, session.worktreePath);
-  } else {
-    contextPrefix = buildPrefix({ ctx, isNew, mode: "minimal-coding", repoName: session.repoName });
+  const isPlanning = session.status !== SessionStatus.ACTIVE;
+  if (harness) {
+    const live = getCodingSession(session.threadKey);
+    if (!live || live.opencode_session_id !== sessionId || live.worktree_path !== session.worktreePath ||
+        live.status !== session.status || ![SessionStatus.PLANNING, SessionStatus.ACTIVE].some(s => s === live.status)) {
+      throw new Error("Coding session is no longer in the requested phase");
+    }
   }
-
-  const abortController = sessionAbortControllers.get(session.threadKey);
 
   return askQuestion({
     sessionId,
@@ -328,10 +355,19 @@ export async function askCodingQuestion(opts: {
     onProgress,
     files,
     agent: session.agent,
+    mode: isPlanning ? "planning" : "code",
+    repo: {
+      name: session.repoName, dir: session.worktreePath, isDefault: true,
+      otherRepos: harness ? otherRepositories(session.repoName) : undefined,
+    },
+    analytics: {
+      userId: ctx.requester.id, channelId: session.channelId, channelName: ctx.place.name, threadKey: session.threadKey,
+    },
+    ctx,
+    isNewSession: isNew,
     customClient: session.client,
     customBaseUrl: serverUrl,
-    customContextPrefix: contextPrefix,
-    abortSignal: abortController?.signal,
+    abortSignal: signal,
   });
 }
 
@@ -339,6 +375,8 @@ export async function askCodingQuestion(opts: {
  * Destroy a coding session: kill server, remove worktree, free port.
  */
 export async function destroyCodingSession(threadKey: string): Promise<void> {
+  const controller = sessionAbortControllers.get(threadKey);
+  if (controller && busy.get(controller) === "pr") throw new Error("A PR is in progress. Wait for it to finish.");
   const row = getCodingSession(threadKey);
   if (!row) return;
 
@@ -394,40 +432,7 @@ async function destroyCodingSessionInternal(
   // Remove client
   sessionClients.delete(threadKey);
 
-  // Remove worktree
-  try {
-    if (existsSync(worktreePath)) {
-      execFileSync("git", ["worktree", "remove", "--force", worktreePath], {
-        cwd: repoDir,
-        encoding: "utf-8",
-        timeout: 30_000,
-      });
-      console.log(`[coding] Worktree removed: ${worktreePath}`);
-    }
-  } catch (err) {
-    console.warn(`[coding] Failed to remove worktree ${worktreePath}:`, err);
-    // Try force removing the directory
-    try {
-      rmSync(worktreePath, { recursive: true, force: true });
-      execFileSync("git", ["worktree", "prune"], {
-        cwd: repoDir,
-        encoding: "utf-8",
-        timeout: 10_000,
-      });
-    } catch {
-      // Best effort
-    }
-  }
-
-  // Clean up empty .worktrees directory so repo sync can resume pulling
-  const worktreesDir = path.join(repoDir, ".worktrees");
-  try {
-    if (existsSync(worktreesDir) && readdirSync(worktreesDir).length === 0) {
-      rmSync(worktreesDir, { recursive: true, force: true });
-    }
-  } catch {
-    // Best effort
-  }
+  if (row?.worktree_path === worktreePath) removeSessionWorktree(repoDir, row);
 
   // Free port
   freePort(port);
@@ -448,26 +453,17 @@ export function getCodingSessionDiff(threadKey: string): {
   if (!row) return null;
 
   try {
-    const diffstat = execFileSync("git", ["diff", "--stat", "HEAD"], {
-      cwd: row.worktree_path,
-      encoding: "utf-8",
-      timeout: 10_000,
-    }).trim();
-
-    const changedFiles = execFileSync(
-      "git", ["diff", "--name-only", "HEAD"],
-      { cwd: row.worktree_path, encoding: "utf-8", timeout: 10_000 },
-    ).trim().split("\n").filter(Boolean);
-
-    // Also check for untracked files
-    const untracked = execFileSync(
-      "git", ["ls-files", "--others", "--exclude-standard"],
-      { cwd: row.worktree_path, encoding: "utf-8", timeout: 10_000 },
-    ).trim().split("\n").filter(Boolean);
-
+    const paths = [".", ...BOT_MANAGED_PATHS.map(name => ":(exclude)" + name)];
+    const git = (...args: string[]) => execFileSync("git", [...args, "--", ...paths], {
+      cwd: row.worktree_path, encoding: "utf8", timeout: 10_000,
+    });
+    const tracked = git("diff", "--name-only", "-z", "HEAD").split("\0").filter(Boolean);
+    const untracked = git("ls-files", "--others", "--exclude-standard", "-z").split("\0").filter(Boolean);
+    const stats = [git("diff", "--stat", "HEAD").trim()];
+    if (untracked.length) stats.push(`${untracked.length} new file${untracked.length === 1 ? "" : "s"}`);
     return {
-      diffstat: diffstat || "(no changes)",
-      changedFiles: [...changedFiles, ...untracked],
+      diffstat: stats.filter(Boolean).join("\n"),
+      changedFiles: [...tracked, ...untracked],
     };
   } catch (err) {
     console.error(`[coding] Failed to get diff for ${threadKey}:`, err);
@@ -475,126 +471,12 @@ export function getCodingSessionDiff(threadKey: string): {
   }
 }
 
-/**
- * Commit, push, and create a draft PR for a coding session.
- * Returns the PR URL on success.
- */
-export async function createCodingSessionPR(
-  threadKey: string,
-  title?: string,
-): Promise<{ prUrl: string; diffstat: string; changedFiles: string[] }> {
-  const row = getCodingSession(threadKey);
-  if (!row) throw new Error("Coding session not found.");
-
-  const cwd = row.worktree_path;
-
-  // Stage all changes except bot configuration files
-  execFileSync("git", ["add", "-A"], { cwd, encoding: "utf-8", timeout: 10_000 });
-  // Unstage bot-managed files/directories that should never be committed
-  for (const managedPath of BOT_MANAGED_PATHS) {
-    try {
-      execFileSync("git", ["reset", "HEAD", "--", managedPath], { cwd, encoding: "utf-8", timeout: 5_000 });
-    } catch {
-      // Path may not exist or have no staged changes — that's fine
-    }
-  }
-
-  // Determine which files are staged for commit (after excluding bot-managed paths)
-  const stagedFilesOutput = execFileSync("git", ["diff", "--cached", "--name-only"], {
-    cwd, encoding: "utf-8", timeout: 10_000,
-  }).trim();
-
-  if (!stagedFilesOutput) {
-    throw new Error("No changes to commit.");
-  }
-
-  const changedFiles = stagedFilesOutput.split("\n").filter(Boolean);
-
-  // Get diffstat before commit
-  const diffstat = execFileSync("git", ["diff", "--cached", "--stat"], {
-    cwd, encoding: "utf-8", timeout: 10_000,
-  }).trim();
-
-  // Resolve user's GitHub PAT for commit attribution and push auth
-  const userPat = getUserGithubPAT(row.user_id);
-  if (!userPat) {
-    throw new Error("No GitHub account connected. Run `github connect <pat>` first.");
-  }
-
-  // Commit with user's identity
-  const commitMessage = title || `bot: changes from coding session ${row.thread_key}`;
-  execFileSync("git", ["commit", "-m", commitMessage], {
-    cwd, encoding: "utf-8", env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: userPat.name,
-      GIT_AUTHOR_EMAIL: userPat.email,
-      GIT_COMMITTER_NAME: userPat.name,
-      GIT_COMMITTER_EMAIL: userPat.email,
-    },
-    timeout: 10_000,
-  });
-
-  // Push branch using user's PAT via GIT_ASKPASS
-  const shortKey = threadKey.replace(".", "-");
-  const askpassPath = `/tmp/git-askpass-${shortKey}.sh`;
-  writeFileSync(askpassPath, `#!/bin/sh\necho '${userPat.token}'\n`, { mode: 0o700 });
-  try {
-    execFileSync("git", ["push", "-u", "origin", row.branch], {
-      cwd, encoding: "utf-8",
-      env: { ...process.env, GIT_ASKPASS: askpassPath, GIT_TERMINAL_PROMPT: "0" },
-      timeout: 60_000,
-    });
-  } finally {
-    try { unlinkSync(askpassPath); } catch { /* best effort */ }
-  }
-
-  // Get the full diff for PR description context
-  let fullDiff = "";
-  try {
-    fullDiff = execFileSync("git", ["diff", "HEAD~1"], {
-      cwd, encoding: "utf-8", timeout: 10_000,
-    }).trim();
-  } catch {
-    // Fallback if diff fails
-  }
-
-  // Ask the coding agent to write a PR description
-  let prBody = "";
+/** A typed command and a button must never publish the same worktree concurrently. */
+export async function createCodingSessionPR(threadKey: string, title?: string, requester?: string) {
   const session = getActiveCodingSession(threadKey);
-  if (session?.opencodeSessionId && fullDiff) {
-    try {
-      const serverUrl = `http://${HOSTNAME}:${session.port}`;
-      const result = await askQuestion({
-        sessionId: session.opencodeSessionId,
-        question: "Write a pull request description for the changes you just made. " +
-          "Include a '## Summary' section explaining WHAT was changed and WHY. " +
-          "Then a '## Changes' section with a bullet list of files and what was done in each. " +
-          "Keep it concise. Do NOT include code snippets. Do NOT use tools — just write the description.\n\n" +
-          `Diff:\n\`\`\`\n${fullDiff.slice(0, 8000)}\n\`\`\``,
-        customClient: session.client,
-        customBaseUrl: serverUrl,
-        isNewSession: false,
-      });
-      prBody = result.text.trim();
-    } catch (err) {
-      console.warn("[coding] Failed to generate PR description:", err);
-    }
-  }
-
-  // Fallback if agent didn't produce a description
-  if (!prBody) {
-    prBody = `Automated coding session by <@${row.user_id}>.\n\n**Changed files:**\n${changedFiles.map(f => `- \`${f}\``).join("\n")}\n\n**Diffstat:**\n\`\`\`\n${diffstat}\n\`\`\``;
-  }
-
-  const prTitle = title || `[Bot] ${row.branch}`;
-
-  const prUrl = execFileSync(
-    "gh",
-    ["pr", "create", "--draft", "--title", prTitle, "--body", prBody, "--head", row.branch],
-    { cwd, encoding: "utf-8", env: { ...process.env, GH_TOKEN: userPat.token }, timeout: 30_000 },
-  ).trim();
-
-  return { prUrl, diffstat, changedFiles };
+  if (!session) throw new Error("Coding session not found.");
+  if (session.status !== SessionStatus.ACTIVE) throw new Error("Approve the current plan before creating a PR.");
+  return withCodingSession(threadKey, "pr", signal => publishCodingPR(session, requester ?? session.userId, title, signal));
 }
 
 /**
@@ -616,12 +498,13 @@ export function startSessionReaper(): ReturnType<typeof setInterval> {
 }
 
 /**
- * Destroy all active coding sessions (for shutdown).
+ * Suspend recoverable drafts and tear down other active sessions for shutdown.
  */
 export async function destroyAllCodingSessions(): Promise<void> {
   const sessions = getActiveCodingSessions();
   for (const session of sessions) {
     try {
+      if (suspendForRestart(session.thread_key)) continue;
       await destroyCodingSession(session.thread_key);
     } catch (err) {
       console.error(`[coding] Failed to destroy session ${session.thread_key}:`, err);
@@ -629,33 +512,40 @@ export async function destroyAllCodingSessions(): Promise<void> {
   }
 }
 
+function suspendForRestart(thread: string) {
+  if (!suspendCodingDraft(thread)) return false;
+  sessionAbortControllers.get(thread)?.abort();
+  sessionAbortControllers.delete(thread);
+  return true;
+}
+
+/** Only the explicit owner command can attach a recovered writer. */
+export async function resumeCodingSession(owner: DraftOwner) {
+  const row = getCodingSession(owner.thread);
+  if (row?.status !== SessionStatus.SUSPENDED || row.user_id !== owner.user || row.channel_id !== owner.channel) {
+    throw new Error("No matching suspended session");
+  }
+  await reconcileCodingCommand(owner.thread);
+  if (getActiveCodingSessions().length >= MAX_CODING_SESSIONS || sessionAbortControllers.has(owner.thread)) {
+    throw new Error("No coding session slot available");
+  }
+  const result = restoreCodingDraft(owner, initializeWorktree);
+  sessionAbortControllers.set(owner.thread, new AbortController());
+  return result;
+}
+
 /**
  * Clean up orphaned worktrees and stale DB entries on startup.
  */
 export function cleanupOrphanedSessions(): void {
-  // Mark any sessions that were "starting" or "active" as destroyed
-  // (they can't survive a process restart since the server processes are gone)
   const sessions = getActiveCodingSessions();
   for (const session of sessions) {
+    if (suspendForRestart(session.thread_key)) continue;
     console.log(`[coding] Cleaning up orphaned session: ${session.thread_key}`);
     const repoRow = getRepo(session.repo_name);
     const repoDir = repoRow?.dir ?? path.dirname(path.dirname(session.worktree_path));
 
-    // Try to remove the worktree
-    try {
-      if (existsSync(session.worktree_path)) {
-        execFileSync("git", ["worktree", "remove", "--force", session.worktree_path], {
-          cwd: repoDir, encoding: "utf-8", timeout: 30_000,
-        });
-      }
-    } catch {
-      try {
-        rmSync(session.worktree_path, { recursive: true, force: true });
-      } catch {
-        // Best effort
-      }
-    }
-
+    removeSessionWorktree(repoDir, session);
     deleteCodingSession(session.thread_key);
   }
 
@@ -684,6 +574,12 @@ export interface AgentInfo {
 export async function listCodingAgents(threadKey: string): Promise<AgentInfo[]> {
   const session = getActiveCodingSession(threadKey);
   if (!session) return [];
+
+  if (session.opencodeSessionId && isHarness(session.opencodeSessionId)) {
+    return repoAgents(session.worktreePath)
+      .filter(a => !INTERNAL_AGENT_NAMES.has(a.name) && !a.name.startsWith(INTERNAL_AGENT_PREFIX))
+      .map(({ name, description }) => ({ name, description, builtIn: false }));
+  }
 
   try {
     const sdkClient = sessionClients.get(threadKey);
@@ -723,32 +619,16 @@ function getDefaultBranch(repoDir: string): string {
   }
 }
 
-/**
- * Clean only files that conflict with our generated config in coding worktrees.
- *
- * Unlike Q&A (which strips everything), coding worktrees KEEP:
- * - .claude/ (CLAUDE.md project instructions, skills — valuable for coding)
- * - .opencode/agents/ (repo-specific agent definitions)
- * - .agents/ (alternative agent directory)
- *
- * We only remove files that would override the opencode.json we generate:
- * - .opencode/opencode.json / .opencode/.opencode (config overrides)
- * - .opencode/plugin/ (we inject our own repo-scope plugin)
- */
-function cleanWorktreeAgents(dir: string): void {
-  const dirsToRemove = [
-    ".opencode/plugin", ".opencode/plugins",
-  ];
-  const filesToRemove = [".opencode/opencode.json", ".opencode/.opencode"];
-
-  for (const d of dirsToRemove) {
-    const full = path.join(dir, d);
-    if (existsSync(full)) rmSync(full, { recursive: true, force: true });
+function initializeWorktree(dir: string, repoDir: string) {
+  cleanRepoConfig(dir, "coding");
+  const rules = path.join(dir, ".opencode/rules");
+  mkdirSync(rules, { recursive: true });
+  const source = path.join(repoDir, ".opencode/rules");
+  if (existsSync(source)) {
+    try { execFileSync("cp", ["-r", source + "/.", rules], { encoding: "utf-8" }); }
+    catch { /* Optional generated references. */ }
   }
-  for (const f of filesToRemove) {
-    const full = path.join(dir, f);
-    if (existsSync(full)) rmSync(full, { force: true });
-  }
+  removeLegacySkillIndex(dir);
 }
 
 async function startCodingServer(

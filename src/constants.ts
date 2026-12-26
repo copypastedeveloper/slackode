@@ -54,16 +54,12 @@ export const MIN_JOB_INTERVAL_MINUTES = 15;
  */
 export const PROBATION_RUNS = 1;
 
-/** Maximum number of agent selection buttons (Slack allows 5 elements per actions block). */
-export const MAX_AGENT_BUTTONS = 5;
-
-/** Maximum number of repo selection buttons (Slack allows 5 elements per actions block). */
-export const MAX_REPO_BUTTONS = 5;
+/** Keep coding selectors readable on mobile. Further choices use additional rows. */
+export const CODING_CHOICES_PER_ROW = 5;
 
 // ── Slack block ID prefixes ──
 
 export const BlockPrefix = {
-  CODING_ACTIONS: "coding_actions_",
   CODING_PR: "coding_pr_",
   CODING_PLAN: "coding_plan_",
   AGENT_SELECT: "agent_select_",

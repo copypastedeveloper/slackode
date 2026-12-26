@@ -1,6 +1,7 @@
 import type { WebClient } from "@slack/web-api";
-import { hasRole } from "../sessions.js";
-import { getActiveCodingSession } from "../coding-session.js";
+import { getCodingSession, hasRole, SessionStatus } from "../sessions.js";
+import { getActiveCodingSession, resumeCodingSession } from "../coding-session.js";
+import { CodingCommandPending } from "../agents/coding-sandbox.js";
 import { getSlackContext, fetchThreadContext, fetchLinkedThreads, toConversationContext, type SlackContext } from "../utils/slack-context.js";
 import { downloadFiles, downloadTurnFiles, TEXT_MIMES, type SlackFile } from "../utils/slack-files.js";
 import { attachedFiles, rememberFiles } from "../db/session-files.js";
@@ -229,6 +230,32 @@ export async function processIncoming(opts: IncomingOpts): Promise<void> {
   }
 
   // ── Coding session routing (developer+ only) ──
+  const saved = getCodingSession(threadTs);
+  const resume = /^code\s+resume$/i.test(question);
+  if (resume || (saved?.status === SessionStatus.SUSPENDED && saved.channel_id === channelId)) {
+    if (!hasRole(userId, "developer")) {
+      await denyAccess(client, channelId, userId, threadTs, "developer");
+      return;
+    }
+    let text = "_I couldn't resume a saved draft for you in this thread. Check the installation, owner, repository and saved history._";
+    if (saved?.status === SessionStatus.SUSPENDED && saved.user_id === userId && saved.channel_id === channelId) {
+      if (!resume) {
+        text = "_Your coding session is suspended. Send `code resume` to recover the last saved draft._";
+      } else {
+        try {
+          const identity = await slackIdentity(client, opts.teamId, botUserId);
+          const draft = await resumeCodingSession({ ...identity, channel: channelId, thread: threadTs, user: userId });
+          text = `Resumed \`${draft.branch}\` with ${draft.files} changed files. ` +
+            (draft.approved ? "Send `status` to review the draft." : "Send a message to continue planning.");
+        } catch (error) {
+          if (error instanceof CodingCommandPending) text = error.message;
+          console.warn("[coding] Could not verify or restore the saved coding draft");
+        }
+      }
+    }
+    await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text });
+    return;
+  }
   // 1. Check if this thread has an active coding session
   const existingCodingSession = getActiveCodingSession(threadTs);
   if (existingCodingSession?.channelId === channelId) {

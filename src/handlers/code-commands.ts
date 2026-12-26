@@ -6,7 +6,7 @@ import {
   destroyCodingSession,
   listCodingAgents,
 } from "../coding-session.js";
-import { SessionStatus } from "../sessions.js";
+import { getCodingSession, SessionStatus } from "../sessions.js";
 
 /**
  * Handle commands inside an active coding thread.
@@ -33,7 +33,8 @@ export async function handleCodeCommand(
     return handleCancel(threadKey, userId);
   }
 
-  const prMatch = trimmed.startsWith("pr") ? 2 : trimmed.startsWith("done") ? 4 : 0;
+  // "Proceed" and "provide more detail" are messages, never PR requests.
+  const prMatch = /^(pr|done)(?:\s|$)/.exec(trimmed)?.[1].length;
   if (prMatch) {
     const session = getActiveCodingSession(threadKey);
     if (session && (session.status === SessionStatus.PLANNING || session.status === SessionStatus.AWAITING_APPROVAL)) {
@@ -61,6 +62,8 @@ export async function handleStatus(threadKey: string): Promise<string> {
   const header = `*Coding session active${phaseLabel}*\nRepo: \`${session.repoName}\`\nBranch: \`${session.branch}\`${agentLabel}`;
 
   if (diff.changedFiles.length === 0) {
+    const commit = getCodingSession(threadKey)?.pr_head;
+    if (commit) return `${header}\n\nNo uncommitted changes. Latest local commit \`${commit.slice(0, 8)}\`. Use \`pr\` to confirm publication or \`done\` to finish.`;
     return `${header}\n\nNo changes yet.`;
   }
 
@@ -92,7 +95,11 @@ export async function handleCancel(threadKey: string, userId: string): Promise<s
   const diff = getCodingSessionDiff(threadKey);
   const hasChanges = diff && diff.changedFiles.length > 0;
 
-  await destroyCodingSession(threadKey);
+  try {
+    await destroyCodingSession(threadKey);
+  } catch (error) {
+    return error instanceof Error ? error.message : "Could not cancel the coding session.";
+  }
 
   if (hasChanges) {
     return `Coding session cancelled. ⚠️ Any uncommitted changes in the worktree have been discarded.`;
@@ -110,10 +117,11 @@ export async function handlePR(
   if (!session) return "_No active coding session._";
 
   try {
-    const { prUrl, diffstat, changedFiles } = await createCodingSessionPR(threadKey, title);
+    const { prUrl, diffstat, changedFiles, created } = await createCodingSessionPR(threadKey, title, userId);
 
     const fileList = changedFiles.map((f) => `• \`${f}\``).join("\n");
-    let msg = `*Draft PR created!*\n${prUrl}\n\n*Changed files:*\n${fileList}\n\n\`\`\`\n${diffstat}\n\`\`\``;
+    const heading = created ? "Draft PR created!" : "Changes are in the existing PR.";
+    let msg = `*${heading}*\n${prUrl}\n\n*Changed files:*\n${fileList}\n\n\`\`\`\n${diffstat}\n\`\`\``;
 
     if (destroyAfter) {
       await destroyCodingSession(threadKey);

@@ -1,7 +1,8 @@
 import { mkdirSync, rmSync, existsSync } from "node:fs";
 import type { WebClient } from "@slack/web-api";
 import { getEffectiveTools, resolveJobAgent } from "./sessions.js";
-import { createSession, askQuestion, abortSessionServerSide } from "./opencode.js";
+import { createSession } from "./opencode.js";
+import { askQuestion, abortSessionServerSide } from "./agents/client.js";
 import { formatResponse } from "./utils/formatting.js";
 import { Action } from "./constants.js";
 import {

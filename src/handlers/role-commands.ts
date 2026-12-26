@@ -1,5 +1,5 @@
 import type { WebClient } from "@slack/web-api";
-import { hasRole, setRole, removeRole, listPermissions, type Role } from "../sessions.js";
+import { hasRole, setRole, removeRole, listPermissions } from "../sessions.js";
 
 /**
  * Handle `role <subcommand>` commands.

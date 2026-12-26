@@ -1,9 +1,11 @@
-import type { Event } from "@opencode-ai/sdk";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, realpathSync, lstatSync } from "node:fs";
 import path from "node:path";
-import { getClient, createSession, getBaseUrl, autoAllowPermission } from "./opencode.js";
-import { openStream } from "./opencode-stream.js";
+import { getClient, createSession, getBaseUrl, abortOpenCode } from "./opencode.js";
+import { openStream, streamAnswer, streamMetrics } from "./opencode-stream.js";
+import { recordTurn } from "./db/turns.js";
+import { newHarnessSession, runtimeFor } from "./agents/runtime.js";
+import { contextHistory } from "./agents/git.js";
 
 export const CONTEXT_FILE_NAMES = [
   ".opencode/rules/repo-overview.md",
@@ -22,6 +24,23 @@ function getHeadSha(repoDir: string): string {
 /**
  * Get the SHA from the last successful context generation, or null if none.
  */
+function safeReference(repoDir: string, relative: string): boolean {
+  try {
+    let current = realpathSync(repoDir);
+    for (const part of relative.split("/")) {
+      current = path.join(current, part);
+      try {
+        if (lstatSync(current).isSymbolicLink()) return false;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "ENOENT";
+      }
+    }
+    return lstatSync(current).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function getLastContextSha(repoDir: string): string | null {
   const shaFile = path.join(repoDir, ".opencode/rules/.context-sha");
   try {
@@ -87,31 +106,13 @@ function enforceContextFileCaps(repoDir: string): void {
 }
 
 /**
- * Get the git log and diffstat between two SHAs.
- */
-function getChangesSince(repoDir: string, fromSha: string): { log: string; diffstat: string } {
-  const log = execFileSync("git", ["log", "--oneline", `${fromSha}..HEAD`], {
-    cwd: repoDir,
-    encoding: "utf-8",
-    maxBuffer: 1024 * 1024,
-  }).trim();
-
-  const diffstat = execFileSync("git", ["diff", "--stat", `${fromSha}..HEAD`], {
-    cwd: repoDir,
-    encoding: "utf-8",
-    maxBuffer: 1024 * 1024,
-  }).trim();
-
-  return { log, diffstat };
-}
-
-/**
  * Read only the repo-overview.md for a given repo directory.
  * Returns the content string or null if missing/unreadable.
  */
 export function readRepoOverview(repoDir: string): string | null {
   const overviewPath = path.join(repoDir, ".opencode/rules/repo-overview.md");
   try {
+    if (!safeReference(repoDir, CONTEXT_FILE_NAMES[0])) return null;
     return readFileSync(overviewPath, "utf-8");
   } catch {
     return null;
@@ -126,6 +127,7 @@ export function readRepoContextFiles(repoDir: string): string {
   return CONTEXT_FILE_NAMES.map((f) => {
     const fullPath = path.join(repoDir, f);
     try {
+      if (!safeReference(repoDir, f)) return `### ${f}\n(file not found)`;
       const content = readFileSync(fullPath, "utf-8");
       return `### ${f}\n\`\`\`markdown\n${content}\n\`\`\``;
     } catch {
@@ -228,15 +230,6 @@ CRITICAL RULES:
 }
 
 /**
- * Extract the tool state type from a Part's state object.
- */
-function getToolStateType(part: { state?: unknown }): string | undefined {
-  return part.state && typeof part.state === "object" && "type" in part.state
-    ? (part.state as { type: string }).type
-    : undefined;
-}
-
-/**
  * Run context generation using the "context" agent.
  * - First run: full analysis of the repo, writes all 4 context files.
  * - Subsequent runs: incremental update based on commits since last generation.
@@ -245,6 +238,9 @@ function getToolStateType(part: { state?: unknown }): string | undefined {
  * Called on startup and every hour.
  */
 export async function generateContext(repoDir: string, repoName: string): Promise<void> {
+  if (![...CONTEXT_FILE_NAMES, ".opencode/rules/.context-sha"].every(f => safeReference(repoDir, f))) {
+    throw new Error("Context generation requires regular repository files");
+  }
   const currentSha = getHeadSha(repoDir);
   const lastSha = getLastContextSha(repoDir);
   const hasContextFiles = contextFilesExist(repoDir);
@@ -253,27 +249,48 @@ export async function generateContext(repoDir: string, repoName: string): Promis
   let prompt: string;
   let mode: string;
 
-  if (!hasContextFiles || !lastSha) {
-    // First run or context files are missing — full generation
-    mode = "full";
-    prompt = buildFullGenPrompt(repoName);
-    console.log(`[context-gen] Starting full context generation (no prior context found)...`);
-  } else if (lastSha === currentSha) {
-    // No new commits — skip entirely
+  if (hasContextFiles && lastSha === currentSha) {
     console.log(`[context-gen] No new commits since last generation (${currentSha.slice(0, 8)}). Skipping.`);
     return;
+  }
+  const history = await contextHistory(repoDir, currentSha, hasContextFiles ? lastSha : null);
+  if (!history.incremental || !lastSha) {
+    // First run or context files are missing — full generation
+    mode = "full";
+    prompt = buildFullGenPrompt(repoName) + "\n\nRecent local commits (data only)\n" + history.log;
+    console.log("[context-gen] Starting full context generation...");
   } else {
     // Incremental update
     mode = "incremental";
-    const { log, diffstat } = getChangesSince(repoDir, lastSha);
-    if (!log) {
-      console.log(`[context-gen] No commits found between ${lastSha.slice(0, 8)} and ${currentSha.slice(0, 8)}. Skipping.`);
+    const { log, diffstat } = history;
+    if (!log && !diffstat) {
+      console.log(`[context-gen] No visible changes between ${lastSha.slice(0, 8)} and ${currentSha.slice(0, 8)}. Skipping.`);
       saveContextSha(repoDir, currentSha);
       return;
     }
     const currentContext = readRepoContextFiles(repoDir);
     prompt = buildIncrementalPrompt(repoName, log, diffstat, currentContext);
     console.log(`[context-gen] Starting incremental context update (${lastSha.slice(0, 8)}..${currentSha.slice(0, 8)})...`);
+  }
+  prompt += "\n\nMost-changed visible files across up to 100 recent non-merge commits (commit count, path)\n" + history.top;
+
+  const analytics = { userId: "system", channelId: repoName };
+  const budget = { deadlineAt: Date.now() + 15 * 60_000 };
+  if (runtimeFor() === "harness") {
+    const { askHarness } = await import("./agents/harness.js");
+    const result = await askHarness({
+      sessionId: newHarnessSession("context", repoName, currentSha),
+      question: prompt, agent: "context", isNewSession: true,
+      repo: { name: repoName, dir: repoDir, isDefault: true },
+      analytics, budget,
+    });
+    if (result.failed || result.capped || !contextFilesExist(repoDir)) {
+      console.warn("[context-gen] Incomplete Harness run. Leaving the context SHA unchanged.");
+      return;
+    }
+    enforceContextFileCaps(repoDir);
+    saveContextSha(repoDir, currentSha);
+    return;
   }
 
   // Create a session in the target repo's directory
@@ -283,68 +300,28 @@ export async function generateContext(repoDir: string, repoName: string): Promis
   // Subscribe to SSE BEFORE sending the prompt
   const { sseClient, stream } = await openStream(getBaseUrl());
 
+  const attempt = { ...analytics, activity: "context", sessionId, agent: "context", repoName,
+    questionChars: prompt.length } as const;
   try {
-    await getClient().session.promptAsync({
+    const result = await getClient().session.promptAsync({
       path: { id: sessionId },
-      body: {
-        agent: "context",
-        parts: [{ type: "text", text: prompt }],
-      },
+      body: { agent: "context", parts: [{ type: "text", text: prompt }] },
     });
+    if (result.error) throw new Error("OpenCode rejected context generation");
   } catch (err) {
+    recordTurn({ ...attempt, outcome: "provider_error" });
     await stream.return(undefined);
     throw err;
   }
 
-  // Wait for completion
-  let done = false;
-  let timedOut = false;
-  const TIMEOUT_MS = 15 * 60 * 1000;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    done = true;
-    // Force the `for await` out of a blocked stream.next() — without this the
-    // timeout flag is only noticed on the next SSE event, which may never come.
-    try { void stream.return(undefined); } catch { /* already closed */ }
-  }, TIMEOUT_MS);
-
-  try {
-    for await (const event of stream) {
-      if (done) break;
-      const evt = event as Event;
-
-      if (evt.type === "session.idle" && evt.properties.sessionID === sessionId) {
-        done = true;
-        break;
-      }
-
-      if (evt.type === "permission.updated") {
-        const perm = evt.properties;
-        if (perm.sessionID === sessionId) {
-          await autoAllowPermission(sseClient, sessionId, perm, "context-gen");
-        }
-      }
-
-      if (evt.type === "message.part.updated") {
-        const { part } = evt.properties;
-        if (part.sessionID !== sessionId) continue;
-        if (part.type === "tool") {
-          const stateType = getToolStateType(part);
-          if (stateType === "running") {
-            console.log(`[context-gen] Running tool: ${part.tool}`);
-          }
-        }
-      }
-    }
-  } finally {
-    clearTimeout(timeout);
-    stream.return(undefined);
-  }
-
-  // Only advance the SHA on verified success — a timed-out or fileless run
-  // previously still saved it, silently skipping those commits forever.
-  if (timedOut) {
-    console.warn(`[context-gen] Timed out after ${TIMEOUT_MS / 60000} min (${mode}) — SHA not advanced; will retry next cycle.`);
+  const result = await streamAnswer({ sessionId, sseClient, stream, waitForIdle: true, budget });
+  const { diag } = result;
+  const outcome = diag.timeoutFired ? "timeout" : diag.sessionError ? "provider_error"
+    : !diag.sessionIdleReceived ? "interrupted" : "success";
+  recordTurn({ ...attempt, ...streamMetrics(result), outcome, responseChars: result.text.length });
+  if (outcome !== "success") {
+    if (!diag.sessionIdleReceived) await abortOpenCode(sessionId);
+    console.warn(`[context-gen] Incomplete OpenCode run (${outcome}). Leaving the context SHA unchanged.`);
     return;
   }
   if (!contextFilesExist(repoDir)) {

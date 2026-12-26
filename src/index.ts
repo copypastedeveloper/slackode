@@ -2,9 +2,15 @@ import bolt from "@slack/bolt";
 const { App } = bolt;
 import { initOpencode } from "./opencode.js";
 import { abortSessionServerSide } from "./agents/client.js";
+import { needsOpenCode, runtimeFor } from "./agents/runtime.js";
+import { closeBuiltins } from "./agents/mcp.js";
+import { stopHarness } from "./agents/harness.js";
+import { recoverCodingCommands } from "./agents/coding-sandbox.js";
+import { startHistorySnapshots } from "./agents/history.js";
+import { startSlackReplyRecovery } from "./surfaces/slack-delivery.js";
 import { matchesSlackControl, slackIdentity } from "./db/slack-threads.js";
 import { getRun, stopRun } from "./run-registry.js";
-import { closeDb, seedToolsFromFile, bootstrapAdmins, hasRole } from "./sessions.js";
+import { closeDb, seedToolsFromFile, bootstrapAdmins } from "./sessions.js";
 import { writeOpencodeConfig } from "./opencode-config.js";
 import { setRepoDir, startServer, stopServer } from "./opencode-server.js";
 import { initRepos, generateContextForAllRepos } from "./repo-manager.js";
@@ -20,10 +26,10 @@ import { startScheduler, stopScheduler } from "./scheduler.js";
 import { approveProbationRun, approveProbationRunNoPost, rejectProbationRun, pauseJobFromRun } from "./job-runner.js";
 import { handleMention } from "./handlers/mention.js";
 import { handleDm } from "./handlers/dm.js";
-import { handleStatus, handlePR, handleCancel } from "./handlers/code-commands.js";
-import { resumeCodingWithAgent, resumeCodingWithRepo, handleApprove, handleRevise, resumeCodingAfterPATConnect } from "./handlers/coding-handler.js";
+import { registerCodingActions } from "./handlers/coding-actions.js";
+import { resumeCodingAfterPATConnect } from "./handlers/coding-handler.js";
 import { validateAndStoreGithubPAT } from "./handlers/github-commands.js";
-import { Action, MAX_AGENT_BUTTONS, MAX_REPO_BUTTONS, GITHUB_CONNECT_MODAL_CALLBACK, TURN_EXTENSION_MS } from "./constants.js";
+import { Action, GITHUB_CONNECT_MODAL_CALLBACK, TURN_EXTENSION_MS } from "./constants.js";
 import { registerToolActions } from "./handlers/tool-actions.js";
 import { readLinearConfig } from "./surfaces/linear/config.js";
 import { startLinearSurface, type LinearSurfaceHandle } from "./surfaces/linear/index.js";
@@ -52,50 +58,8 @@ const app = new App({
 // Register event handlers
 app.event("app_mention", handleMention);
 app.event("message", handleDm);
+registerCodingActions(app);
 registerToolActions(app);
-
-// Helper: check developer permission for button actions
-async function requireDeveloper(
-  userId: string, channel: string, threadTs: string, client: InstanceType<typeof App>["client"],
-): Promise<boolean> {
-  if (hasRole(userId, "developer")) return true;
-  await client.chat.postEphemeral({
-    channel, user: userId, thread_ts: threadTs,
-    text: "This action requires *developer* permissions. Ask an admin to run `role add @you developer`.",
-  });
-  return false;
-}
-
-// Register coding session button actions
-app.action(Action.CODING_STATUS, async ({ action, ack, body, client }) => {
-  await ack();
-  const threadTs = (action as { value: string }).value;
-  const channel = (body as { channel?: { id: string } }).channel?.id;
-  if (!channel) return;
-  if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-  const reply = await handleStatus(threadTs);
-  await client.chat.postMessage({ channel, thread_ts: threadTs, text: reply });
-});
-
-app.action(Action.CODING_PR, async ({ action, ack, body, client }) => {
-  await ack();
-  const threadTs = (action as { value: string }).value;
-  const channel = (body as { channel?: { id: string } }).channel?.id;
-  if (!channel) return;
-  if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-  const reply = await handlePR(threadTs, body.user.id, undefined, false);
-  await client.chat.postMessage({ channel, thread_ts: threadTs, text: reply });
-});
-
-app.action(Action.CODING_DONE, async ({ action, ack, body, client }) => {
-  await ack();
-  const threadTs = (action as { value: string }).value;
-  const channel = (body as { channel?: { id: string } }).channel?.id;
-  if (!channel) return;
-  if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-  const reply = await handlePR(threadTs, body.user.id, undefined, true);
-  await client.chat.postMessage({ channel, thread_ts: threadTs, text: reply });
-});
 
 // Scheduled-job probation buttons. These live in the job owner's DM, so the
 // clicker is the owner by construction; we replace the button message with the
@@ -165,58 +129,6 @@ registerProbationAction(Action.JOB_APPROVE, (runId) => approveProbationRunNoPost
 registerProbationAction(Action.JOB_NEEDS_WORK, rejectProbationRun);
 registerProbationAction(Action.JOB_PAUSE, pauseJobFromRun);
 
-// Repo selection buttons (select_repo_0 through select_repo_N)
-for (let i = 0; i < MAX_REPO_BUTTONS; i++) {
-  app.action(`${Action.SELECT_REPO_PREFIX}${i}`, async ({ action, ack, body, client }) => {
-    await ack();
-    const { threadTs, repoName } = JSON.parse((action as { value: string }).value);
-    const channel = (body as { channel?: { id: string } }).channel?.id;
-    if (!channel) return;
-    if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-    await resumeCodingWithRepo(threadTs, repoName, client, channel);
-  });
-}
-
-// Agent selection buttons (select_agent_0 through select_agent_N)
-for (let i = 0; i < MAX_AGENT_BUTTONS; i++) {
-  app.action(`${Action.SELECT_AGENT_PREFIX}${i}`, async ({ action, ack, body, client }) => {
-    await ack();
-    const { threadTs, agent } = JSON.parse((action as { value: string }).value);
-    const channel = (body as { channel?: { id: string } }).channel?.id;
-    if (!channel) return;
-    if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-    await resumeCodingWithAgent(threadTs, agent, client, channel);
-  });
-}
-
-app.action(Action.CODING_APPROVE, async ({ action, ack, body, client }) => {
-  await ack();
-  const threadTs = (action as { value: string }).value;
-  const channel = (body as { channel?: { id: string } }).channel?.id;
-  if (!channel) return;
-  if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-  await handleApprove(threadTs, body.user.id, client, channel);
-});
-
-app.action(Action.CODING_REVISE, async ({ action, ack, body, client }) => {
-  await ack();
-  const threadTs = (action as { value: string }).value;
-  const channel = (body as { channel?: { id: string } }).channel?.id;
-  if (!channel) return;
-  if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-  await handleRevise(threadTs, body.user.id, client, channel);
-});
-
-app.action(Action.CODING_CANCEL, async ({ action, ack, body, client }) => {
-  await ack();
-  const threadTs = (action as { value: string }).value;
-  const channel = (body as { channel?: { id: string } }).channel?.id;
-  if (!channel) return;
-  if (!(await requireDeveloper(body.user.id, channel, threadTs, client))) return;
-  const reply = await handleCancel(threadTs, body.user.id);
-  await client.chat.postMessage({ channel, thread_ts: threadTs, text: reply });
-});
-
 // GitHub Connect button → open modal
 app.action(Action.GITHUB_CONNECT, async ({ action, ack, body, client }) => {
   await ack();
@@ -283,7 +195,7 @@ app.view(GITHUB_CONNECT_MODAL_CALLBACK, async ({ ack, view, body, client }) => {
     });
 
     // Resume the pending coding session
-    await resumeCodingAfterPATConnect(threadTs, client, channelId);
+    await resumeCodingAfterPATConnect(threadTs, channelId, userId);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await ack({
@@ -305,9 +217,15 @@ async function runContextGeneration(): Promise<void> {
 }
 
 let linearSurface: LinearSurfaceHandle | null = null;
+let servingOpenCode = false;
+let reaperInterval: NodeJS.Timeout | undefined;
+let contextTimer: NodeJS.Timeout | undefined;
+let historySnapshots: Awaited<ReturnType<typeof startHistorySnapshots>>;
+let stopReplyRecovery: ReturnType<typeof startSlackReplyRecovery> | undefined;
 
 // Start the app
 async function start(): Promise<void> {
+  historySnapshots = await startHistorySnapshots();
   // 0. Linear webhook listener (optional). Started first so load balancer
   //    health checks pass while OpenCode boots; events wait until it's ready.
   const linearConfig = readLinearConfig();
@@ -326,14 +244,16 @@ async function start(): Promise<void> {
     console.log(`[permissions] Bootstrapped ${adminIds.length} admin(s) from ADMIN_USERS`);
   }
 
-  // 2. Generate opencode.json from DB-backed tool config
-  setRepoDir(REPO_DIR);
-  await writeOpencodeConfig(REPO_DIR);
-
-  // 3. Restore opencode's DB to local disk, then start the server and wait for health
-  restoreOpencodeDb();
-  await startServer();
-  startPeriodicOpencodeDbSnapshot();
+  // Legacy mappings always keep their original provider and snapshot path.
+  if (needsOpenCode()) {
+    setRepoDir(REPO_DIR);
+    await writeOpencodeConfig(REPO_DIR);
+    restoreOpencodeDb();
+    await startServer();
+    initOpencode(OPENCODE_URL);
+    servingOpenCode = true;
+    startPeriodicOpencodeDbSnapshot();
+  }
 
   // 3b. Start periodic OAuth token refresh
   startPeriodicTokenRefresh();
@@ -343,34 +263,34 @@ async function start(): Promise<void> {
     startPeriodicGDocsSync();
   }
 
-  // 4. Initialize OpenCode SDK client
-  initOpencode(OPENCODE_URL);
-
   // 5. Initialize repo manager (seeds default repo from env if needed)
   await initRepos();
 
   // 6. Clean up any orphaned coding sessions from a prior crash
+  await recoverCodingCommands();
   cleanupOrphanedSessions();
 
   // 6b. OpenCode and repos are up: let queued Linear events through
   linearSurface?.markReady();
 
+  // Capture interrupted deliveries before accepting new Slack turns.
+  stopReplyRecovery = startSlackReplyRecovery(app.client);
   // 7. Start Slack bot
   await app.start();
-  console.log(`Slack bot is running (OpenCode server: ${OPENCODE_URL})`);
+  console.log(`Slack bot is running (default runtime: ${runtimeFor()}, OpenCode: ${servingOpenCode})`);
 
   // 8. Start coding session idle reaper (every 5 min)
-  const reaperInterval = startSessionReaper();
+  reaperInterval = startSessionReaper();
 
   // 9. Start the scheduled-jobs tick (needs app.client for posting)
   startScheduler(app.client);
 
   // Generate context files after a delay so startup Q&A isn't rate-limited
   const CONTEXT_GEN_STARTUP_DELAY_MS = 5 * 60 * 1000; // 5 minutes
-  setTimeout(() => {
-    runContextGeneration();
+  contextTimer = setTimeout(() => {
+    void runContextGeneration();
     // Regenerate context every hour after the first run
-    setInterval(runContextGeneration, CONTEXT_GEN_INTERVAL_MS);
+    contextTimer = setInterval(runContextGeneration, CONTEXT_GEN_INTERVAL_MS);
   }, CONTEXT_GEN_STARTUP_DELAY_MS);
 }
 
@@ -382,6 +302,11 @@ async function shutdown(signal: string): Promise<void> {
     return;
   }
   shuttingDown = true;
+  clearInterval(reaperInterval);
+  clearTimeout(contextTimer);
+  const drainingReplies = stopReplyRecovery?.();
+  await stopHarness();
+  await closeBuiltins();
   console.log(`[shutdown] start (signal=${signal})`);
   try { await linearSurface?.close(); } catch (e) { console.warn("[shutdown] linearSurface.close:", e); }
   try { stopScheduler(); } catch (e) { console.warn("[shutdown] stopScheduler:", e); }
@@ -389,9 +314,12 @@ async function shutdown(signal: string): Promise<void> {
   try { stopPeriodicGDocsSync(); } catch (e) { console.warn("[shutdown] stopPeriodicGDocsSync:", e); }
   try { stopPeriodicOpencodeDbSnapshot(); } catch (e) { console.warn("[shutdown] stopPeriodicOpencodeDbSnapshot:", e); }
   try { await destroyAllCodingSessions(); } catch (e) { console.warn("[shutdown] destroyAllCodingSessions:", e); }
-  console.log("[shutdown] stopping opencode server");
-  try { await stopServer(); } catch (e) { console.warn("[shutdown] stopServer:", e); }
-  try { await finalSnapshotOpencodeDb(); } catch (e) { console.warn("[shutdown] finalSnapshotOpencodeDb:", e); }
+  if (servingOpenCode) {
+    try { await stopServer(); } catch (e) { console.warn("[shutdown] stopServer:", e); }
+    try { await finalSnapshotOpencodeDb(); } catch (e) { console.warn("[shutdown] finalSnapshotOpencodeDb:", e); }
+  }
+  try { await historySnapshots?.stop(); } catch (e) { console.error("[shutdown] Harness snapshot failed", e); }
+  await drainingReplies;
   try { closeDb(); } catch (e) { console.warn("[shutdown] closeDb:", e); }
   console.log("[shutdown] done — exiting");
   process.exit(0);

@@ -2,7 +2,7 @@ import type { OpencodeClient } from "@opencode-ai/sdk";
 import type { ConvertedFile } from "../attachments.js";
 import type { RepoInfo } from "../context-prefix.js";
 import type { ConversationContext } from "../conversation-context.js";
-import { abortSessionServerSide as abortOpenCode, askQuestion as askOpenCode, createSession } from "../opencode.js";
+import { abortOpenCode, askOpenCode, createSession } from "../opencode.js";
 import { abortHarness, askHarness } from "./harness.js";
 import { isHarness, newHarnessSession, runtimeFor } from "./runtime.js";
 
