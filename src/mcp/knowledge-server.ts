@@ -2,7 +2,7 @@
 /**
  * Local MCP server for knowledge and memory search.
  *
- * Exposes three tools the OpenCode agent can call on demand:
+ * Exposes three tools the agent can call on demand:
  *   - search_knowledge: semantic search across DB-backed knowledge entries
  *   - recall_memories: semantic search across saved memories
  *   - save_memory: save new memories (conventions, corrections, decisions)
@@ -10,7 +10,7 @@
  * Uses LanceDB for vector search and a local embedding model
  * (all-MiniLM-L6-v2) so no external API calls are needed.
  *
- * Runs as a stdio-based MCP server spawned by OpenCode.
+ * Runs as a stdio-based MCP server spawned by the MCP broker.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";

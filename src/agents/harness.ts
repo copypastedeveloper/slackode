@@ -6,7 +6,7 @@ import { getDb } from "../db/index.js";
 import { acknowledgeTurn, recordTurn, type TurnOutcome } from "../db/turns.js";
 import type { AskQuestionOpts, AskResult } from "./client.js";
 import { accessFor, connectTools } from "./mcp.js";
-import { bindingFor, markCommitted, reserveHistory } from "./runtime.js";
+import { MIGRATION_NOTICE, bindingFor, markCommitted, reserveHistory } from "./runtime.js";
 import { harnessModel } from "./provider.js";
 import { closeIdleWorkers, runPython, type WorkerUsage } from "./python.js";
 import { turnInstructions } from "./guidance.js";
@@ -36,10 +36,6 @@ function withRecovery(first: WorkerUsage | undefined, recovery?: WorkerUsage | n
       first.costUsd ?? recovery.costUsd,
     incompleteUsage: first.incompleteUsage || recovery.incompleteUsage || first.costUsd == null || recovery.costUsd == null,
   };
-}
-
-export function abortHarness(id: string): void {
-  running.get(id)?.abort();
 }
 
 export async function stopHarness(): Promise<void> {
@@ -120,6 +116,10 @@ export async function askHarness(opts: AskQuestionOpts): Promise<AskResult> {
     // The worker has already spent these tokens. Save usage outside the
     // transaction so a failed acknowledgement cannot erase the attempt.
     responseChars = answer.text.length;
+    if (!binding.committed && binding.purpose === "qa" &&
+        getDb().prepare("SELECT 1 FROM archived_sessions WHERE replacement_id=?").get(sessionId)) {
+      answer = { ...answer, text: MIGRATION_NOTICE + answer.text };
+    }
     compacted = !!answer.compacted;
     logUsage("interrupted");
     if (codingTurn) checkCodingSession();

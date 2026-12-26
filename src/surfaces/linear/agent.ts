@@ -3,7 +3,6 @@
  * the answers back as agent activities. Each Linear agent session is one
  * thread (`linear:<agentSessionId>`).
  */
-import { usesHarness } from "../../agents/runtime.js";
 import { LinearInbox, type LinearInput } from "./delivery.js";
 import type { TurnRunner } from "../../turn-runner.js";
 import { retryWithDelays } from "../../utils/retry.js";
@@ -51,7 +50,7 @@ export const LINEAR_SURFACE: SurfaceTraits = {
 export interface LinearAgentDeps {
   linear: LinearApi;
   getIdentity: () => Promise<LinearIdentity>;
-  /** Resolves once OpenCode is serving; events that arrive during boot wait for it. */
+  /** Resolves once repositories are ready; events that arrive during boot wait for it. */
   ready: Promise<void>;
   runTurn: TurnRunner["runTurn"];
   stopThread: TurnRunner["stopThread"];
@@ -176,8 +175,6 @@ export class LinearAgent {
   admit(e: AgentSessionEvent): boolean {
     const input = inputFrom(e);
     if (!input) return false;
-    // A retired mapping must not turn a redelivery into a fresh OpenCode call.
-    if (!usesHarness(threadKeyFor(input.session), LINEAR_SCOPE_ID)) return !LinearInbox.recorded(input);
     if (!this.owner || !this.store) throw new Error("Linear identity not ready");
     return authorized(e, this.owner) && this.store.admit(input);
   }
@@ -268,7 +265,6 @@ export class LinearAgent {
       await this.deps.runTurn(new LinearTurnSurface(activities, id, receipt), {
         question,
         context,
-        waitForRestart: true,
       });
     } catch (err) {
       if (receipt) {

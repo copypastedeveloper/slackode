@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { bindingFor, newHarnessSession } from "../../agents/runtime.js";
+import { bindingFor } from "../../agents/runtime.js";
 import type { ConversationContext } from "../../conversation-context.js";
 import { decrypt, encrypt } from "../../crypto.js";
 import { getDb } from "../../db/index.js";
-import { getSessionId, saveSession } from "../../db/sessions.js";
+import { ensureSession, getSessionId } from "../../db/sessions.js";
 import { retryWithDelays } from "../../utils/retry.js";
 import type { ActivityContent, LinearApi, LinearIdentity } from "./client.js";
 import { LINEAR_SCOPE_ID } from "./config.js";
@@ -61,8 +61,7 @@ export class LinearInbox {
       .get(input.session, input.key);
   }
 
-  // Signed and authorized by the caller. Pin the runtime before acknowledging
-  // so a rollout change cannot move a queued event to another engine.
+  // Reserve the conversation before acknowledging the signed webhook.
   admit(input: LinearInput): boolean {
     const db = getDb();
     return db.transaction(() => {
@@ -71,11 +70,7 @@ export class LinearInbox {
         AND (organization_id<>? OR app_user_id<>?)`).get(input.session, ...this.owner);
       if (foreign) return false;
       const key = thread(input.session);
-      let sessionId = getSessionId(key);
-      if (!sessionId) {
-        sessionId = newHarnessSession("qa", LINEAR_SCOPE_ID, key);
-        saveSession(key, sessionId, LINEAR_SCOPE_ID);
-      } else assertBinding(sessionId, key);
+      const { sessionId } = ensureSession(key, LINEAR_SCOPE_ID);
       const id = randomUUID();
       const { ciphertext, iv, tag } = pack(id, input);
       db.prepare(`INSERT INTO harness_linear_events

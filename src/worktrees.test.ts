@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 const root = mkdtempSync(join(tmpdir(), "coding worktrees-"));
 const dir = join(root, "main checkout"), origin = join(root, "origin");
 const env = {
-  PATH: process.env.PATH, HOME: root, AGENT_RUNTIME: "harness", REPO_DIR: dir,
+  PATH: process.env.PATH, HOME: root, REPO_DIR: dir,
   SESSIONS_DB_PATH: join(root, "application.db"), HARNESS_CODING_RECOVERY: "0",
   GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: "file",
 };
@@ -71,10 +71,10 @@ test("manual and hourly sync require all linked worktrees to match idle suspende
   db.updateCodingSessionStatus(thread, "suspended");
   mode("fetch");
   db.getDb().prepare("INSERT INTO harness_coding_drafts VALUES (?,?, 'fixture', 'iv', 'tag')")
-    .run(thread, session.opencodeSessionId);
+    .run(thread, session.sessionId);
   mode("linked");
   db.getDb().prepare("INSERT INTO harness_coding_commands (thread_key,session_id,candidate,token,daemon) VALUES (?,?,'c','t','d')")
-    .run(thread, session.opencodeSessionId);
+    .run(thread, session.sessionId);
   mode("fetch");
   db.getDb().prepare("DELETE FROM harness_coding_commands WHERE thread_key=?").run(thread);
   git(dir, "worktree", "lock", session.worktreePath);
@@ -103,10 +103,32 @@ test("a linked worktree parent cannot redirect coding into another directory", a
   }
 });
 
+test("only generated references seed a worktree and rules never become agent profiles", async () => {
+  const { seedReferences } = await import("./context-gen.js");
+  const { repoAgents } = await import("./agents/guidance.js");
+  const target = join(root, "references");
+  const from = join(dir, ".agents/rules");
+  const to = join(target, ".agents/rules");
+  mkdirSync(from, { recursive: true });
+  mkdirSync(to, { recursive: true });
+  writeFileSync(join(from, "repo-overview.md"), "generated");
+  writeFileSync(join(from, "directory-map.md"), "generated map");
+  writeFileSync(join(from, "team.md"), "shared only");
+  writeFileSync(join(to, "directory-map.md"), "tracked map");
+  symlinkSync(join(origin, "source"), join(to, "conventions.md"));
+  writeFileSync(join(from, "conventions.md"), "generated conventions");
+  seedReferences(dir, target);
+  assert.equal(readFileSync(join(to, "repo-overview.md"), "utf8"), "generated");
+  assert.equal(readFileSync(join(to, "directory-map.md"), "utf8"), "tracked map");
+  assert.equal(readFileSync(join(origin, "source"), "utf8"), "Base");
+  assert.ok(!existsSync(join(to, "team.md")));
+  assert.deepEqual(repoAgents(target), []);
+});
+
 test("checkout initialization failure leaves no live session or working directory", async () => {
   const thread = "1700000000.000192";
-  symlinkSync("source", join(origin, ".opencode"));
-  git(origin, "add", ".opencode");
+  symlinkSync("source", join(origin, ".agents"));
+  git(origin, "add", ".agents");
   git(origin, "commit", "-m", "Unusable configuration");
   await assert.rejects(coding.createCodingSession(thread, "U", "C", "code", "blocked", "fixture"), /Linked worktree/);
   assert.ok(!db.getCodingSession(thread));

@@ -1,17 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, realpathSync, lstatSync } from "node:fs";
+import { constants, copyFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, lstatSync } from "node:fs";
 import path from "node:path";
-import { getClient, createSession, getBaseUrl, abortOpenCode } from "./opencode.js";
-import { openStream, streamAnswer, streamMetrics } from "./opencode-stream.js";
-import { recordTurn } from "./db/turns.js";
-import { newHarnessSession, runtimeFor } from "./agents/runtime.js";
+import { newHarnessSession } from "./agents/runtime.js";
 import { contextHistory } from "./agents/git.js";
 
 export const CONTEXT_FILE_NAMES = [
-  ".opencode/rules/repo-overview.md",
-  ".opencode/rules/directory-map.md",
-  ".opencode/rules/key-abstractions.md",
-  ".opencode/rules/conventions.md",
+  ".agents/rules/repo-overview.md",
+  ".agents/rules/directory-map.md",
+  ".agents/rules/key-abstractions.md",
+  ".agents/rules/conventions.md",
 ];
 
 /**
@@ -21,9 +18,6 @@ function getHeadSha(repoDir: string): string {
   return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf-8" }).trim();
 }
 
-/**
- * Get the SHA from the last successful context generation, or null if none.
- */
 function safeReference(repoDir: string, relative: string): boolean {
   try {
     let current = realpathSync(repoDir);
@@ -41,8 +35,23 @@ function safeReference(repoDir: string, relative: string): boolean {
   }
 }
 
+/** Copy only generated references. Leave tracked files and symlinks alone. */
+export function seedReferences(source: string, target: string) {
+  for (const relative of [...CONTEXT_FILE_NAMES, ".agents/rules/.context-sha"]) {
+    const from = path.join(source, relative);
+    if (!safeReference(source, relative) || !existsSync(from) || !safeReference(target, relative)) continue;
+    const to = path.join(target, relative);
+    mkdirSync(path.dirname(to), { recursive: true });
+    try {
+      copyFileSync(from, to, constants.COPYFILE_EXCL);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+}
+
 function getLastContextSha(repoDir: string): string | null {
-  const shaFile = path.join(repoDir, ".opencode/rules/.context-sha");
+  const shaFile = path.join(repoDir, ".agents/rules/.context-sha");
   try {
     if (existsSync(shaFile)) {
       return readFileSync(shaFile, "utf-8").trim();
@@ -57,7 +66,7 @@ function getLastContextSha(repoDir: string): string | null {
  * Save the current HEAD SHA as the last context generation point.
  */
 function saveContextSha(repoDir: string, sha: string): void {
-  const shaFile = path.join(repoDir, ".opencode/rules/.context-sha");
+  const shaFile = path.join(repoDir, ".agents/rules/.context-sha");
   writeFileSync(shaFile, sha + "\n", "utf-8");
 }
 
@@ -106,24 +115,9 @@ function enforceContextFileCaps(repoDir: string): void {
 }
 
 /**
- * Read only the repo-overview.md for a given repo directory.
- * Returns the content string or null if missing/unreadable.
- */
-export function readRepoOverview(repoDir: string): string | null {
-  const overviewPath = path.join(repoDir, ".opencode/rules/repo-overview.md");
-  try {
-    if (!safeReference(repoDir, CONTEXT_FILE_NAMES[0])) return null;
-    return readFileSync(overviewPath, "utf-8");
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Read the current contents of all context files for a given repo directory.
- * Exported so that the OpenCode client can include non-default repo context in prompts.
  */
-export function readRepoContextFiles(repoDir: string): string {
+function readRepoContextFiles(repoDir: string): string {
   return CONTEXT_FILE_NAMES.map((f) => {
     const fullPath = path.join(repoDir, f);
     try {
@@ -144,17 +138,17 @@ function buildFullGenPrompt(repoName: string): string {
 
 Look at directory structure, config files, key source directories, and recent git history. Then write the following files using the write tool.
 
-## File 1: .opencode/rules/repo-overview.md (target: 80-120 lines)
+## File 1: .agents/rules/repo-overview.md (target: 80-120 lines)
 
 - What the project is and does
 - Tech stack (languages, frameworks, databases — only confirmed)
 - Top-level directory layout with brief descriptions
 
-## File 2: .opencode/rules/directory-map.md (target: 100-200 lines)
+## File 2: .agents/rules/directory-map.md (target: 100-200 lines)
 
 Navigational map of important directories, 1-2 levels deep. Focus on business logic, APIs, data models, config. Skip node_modules, dist, build, migrations, __pycache__.
 
-## File 3: .opencode/rules/key-abstractions.md (target: 100-200 lines)
+## File 3: .agents/rules/key-abstractions.md (target: 100-200 lines)
 
 Key domain abstractions with file paths:
 - Data models / entities (top 20-30 most important, not exhaustive)
@@ -163,7 +157,7 @@ Key domain abstractions with file paths:
 - Background jobs / async tasks
 Only include what exists. Cite file paths. Prioritize breadth over depth — a Q&A agent can always read files for detail.
 
-## File 4: .opencode/rules/conventions.md (target: 80-150 lines)
+## File 4: .agents/rules/conventions.md (target: 80-150 lines)
 
 - File organization patterns
 - Naming conventions
@@ -238,7 +232,7 @@ CRITICAL RULES:
  * Called on startup and every hour.
  */
 export async function generateContext(repoDir: string, repoName: string): Promise<void> {
-  if (![...CONTEXT_FILE_NAMES, ".opencode/rules/.context-sha"].every(f => safeReference(repoDir, f))) {
+  if (![...CONTEXT_FILE_NAMES, ".agents/rules/.context-sha"].every(f => safeReference(repoDir, f))) {
     throw new Error("Context generation requires regular repository files");
   }
   const currentSha = getHeadSha(repoDir);
@@ -276,56 +270,15 @@ export async function generateContext(repoDir: string, repoName: string): Promis
 
   const analytics = { userId: "system", channelId: repoName };
   const budget = { deadlineAt: Date.now() + 15 * 60_000 };
-  if (runtimeFor() === "harness") {
-    const { askHarness } = await import("./agents/harness.js");
-    const result = await askHarness({
-      sessionId: newHarnessSession("context", repoName, currentSha),
-      question: prompt, agent: "context", isNewSession: true,
-      repo: { name: repoName, dir: repoDir, isDefault: true },
-      analytics, budget,
-    });
-    if (result.failed || result.capped || !contextFilesExist(repoDir)) {
-      console.warn("[context-gen] Incomplete Harness run. Leaving the context SHA unchanged.");
-      return;
-    }
-    enforceContextFileCaps(repoDir);
-    saveContextSha(repoDir, currentSha);
-    return;
-  }
-
-  // Create a session in the target repo's directory
-  const sessionId = await createSession(`Context ${mode}: ${repoName}`, repoDir);
-  console.log(`[context-gen] Session created: ${sessionId}`);
-
-  // Subscribe to SSE BEFORE sending the prompt
-  const { sseClient, stream } = await openStream(getBaseUrl());
-
-  const attempt = { ...analytics, activity: "context", sessionId, agent: "context", repoName,
-    questionChars: prompt.length } as const;
-  try {
-    const result = await getClient().session.promptAsync({
-      path: { id: sessionId },
-      body: { agent: "context", parts: [{ type: "text", text: prompt }] },
-    });
-    if (result.error) throw new Error("OpenCode rejected context generation");
-  } catch (err) {
-    recordTurn({ ...attempt, outcome: "provider_error" });
-    await stream.return(undefined);
-    throw err;
-  }
-
-  const result = await streamAnswer({ sessionId, sseClient, stream, waitForIdle: true, budget });
-  const { diag } = result;
-  const outcome = diag.timeoutFired ? "timeout" : diag.sessionError ? "provider_error"
-    : !diag.sessionIdleReceived ? "interrupted" : "success";
-  recordTurn({ ...attempt, ...streamMetrics(result), outcome, responseChars: result.text.length });
-  if (outcome !== "success") {
-    if (!diag.sessionIdleReceived) await abortOpenCode(sessionId);
-    console.warn(`[context-gen] Incomplete OpenCode run (${outcome}). Leaving the context SHA unchanged.`);
-    return;
-  }
-  if (!contextFilesExist(repoDir)) {
-    console.warn(`[context-gen] Generation finished but context files are missing (${mode}) — SHA not advanced; will retry next cycle.`);
+  const { askHarness } = await import("./agents/harness.js");
+  const result = await askHarness({
+    sessionId: newHarnessSession("context", repoName, currentSha),
+    question: prompt, agent: "context", isNewSession: true,
+    repo: { name: repoName, dir: repoDir, isDefault: true },
+    analytics, budget,
+  });
+  if (result.failed || result.capped || !contextFilesExist(repoDir)) {
+    console.warn("[context-gen] Incomplete Harness run. Leaving the context SHA unchanged.");
     return;
   }
   enforceContextFileCaps(repoDir);

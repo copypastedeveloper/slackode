@@ -22,7 +22,6 @@ class FakeSurface implements Surface {
 
   constructor(readonly threadKey = "t1", readonly runKey = "run1") {}
 
-  async restarting() { this.events.push("restarting"); }
   async queued() { this.events.push("queued"); }
   progress(status: string) { this.events.push(`progress:${status}`); }
   begin() { this.events.push("begin"); }
@@ -38,27 +37,19 @@ function setup(overrides: {
   ask?: (opts: AskQuestionOpts) => Promise<AskResult>;
   isNew?: boolean;
   compacted?: boolean;
-  restarting?: () => boolean;
   scope?: ScopeConfig;
   getOrCreate?: TurnRunnerDeps["sessions"]["getOrCreate"];
 } = {}) {
   const runs = new Map<string, ActiveRun>();
   const compacted = new Map<string, boolean>([["t1", overrides.compacted ?? false]]);
-  const removed: string[] = [];
   const asks: AskQuestionOpts[] = [];
-  let restarts = 0;
-  const serverAborts: string[] = [];
   const deps: TurnRunnerDeps = {
-    abortServerSide: async (id) => { serverAborts.push(id); },
     ask: async (opts) => {
       asks.push(opts);
       return overrides.ask ? overrides.ask(opts) : { text: "answer", isQuestion: false, compacted: false };
     },
-    isRestarting: overrides.restarting ?? (() => false),
-    waitForRestart: async () => { restarts++; },
     sessions: {
       getOrCreate: overrides.getOrCreate ?? (async () => ({ sessionId: "s1", isNew: overrides.isNew ?? false })),
-      remove: (k) => { removed.push(k); },
       isCompacted: (k) => compacted.get(k) ?? false,
       setCompacted: (k, v) => { compacted.set(k, v); },
     },
@@ -70,7 +61,7 @@ function setup(overrides: {
     resolveScope: () => overrides.scope ?? {},
     turnCapMs: 60_000,
   };
-  return { deps, runs, compacted, removed, asks, serverAborts, restarts: () => restarts, ...createTurnRunner(deps) };
+  return { deps, runs, compacted, asks, ...createTurnRunner(deps) };
 }
 
 /** Simulates a Stop that lands between registering the run and asking. */
@@ -100,14 +91,6 @@ describe("runTurn", () => {
     assert.ok(s.events.includes("progress:reading"));
   });
 
-  it("does nothing but tell the surface while OpenCode restarts", async () => {
-    const t = setup({ restarting: () => true });
-    const s = new FakeSurface();
-    assert.equal(await t.runTurn(s, req()), "restarting");
-    assert.deepEqual(s.events, ["restarting"]);
-    assert.equal(t.asks.length, 0);
-  });
-
   it("sends full context for new sessions and after compaction, clearing the flag", async () => {
     const fresh = setup({ isNew: true });
     await fresh.runTurn(new FakeSurface(), req());
@@ -129,14 +112,6 @@ describe("runTurn", () => {
     assert.equal(t.compacted.get("t1"), true);
   });
 
-  it("retires a dead session mapping but still replies", async () => {
-    const t = setup({ ask: async () => ({ text: "sorry", isQuestion: false, compacted: false, failed: true, deadSession: true }) });
-    const s = new FakeSurface();
-    await t.runTurn(s, req());
-    assert.deepEqual(t.removed, ["t1"]);
-    assert.equal(s.replies[0].markdown, "sorry");
-  });
-
   it("passes the capped flag through to the reply", async () => {
     const t = setup({ ask: async () => ({ text: "partial", isQuestion: false, compacted: false, capped: true }) });
     const s = new FakeSurface();
@@ -144,7 +119,7 @@ describe("runTurn", () => {
     assert.equal(s.replies[0].capped, true);
   });
 
-  it("reports a user stop instead of an answer, and aborts again once settled", async () => {
+  it("reports a user stop instead of an answer, and signals the worker", async () => {
     const s = new FakeSurface();
     const t = setup({
       ask: async (opts) => {
@@ -158,7 +133,6 @@ describe("runTurn", () => {
     });
     assert.equal(await t.runTurn(s, req()), "stopped");
     assert.deepEqual(s.events, ["begin", "end", "stopped"]);
-    assert.deepEqual(t.serverAborts, ["s1"]);
     assert.equal(t.runs.size, 0);
   });
 
@@ -207,38 +181,11 @@ describe("runTurn", () => {
     assert.equal(t.runs.size, 0);
   });
 
-  it("waits out a restart mid-turn and retries once with a fresh deadline", async () => {
-    let calls = 0;
-    let restarting = false;
-    let run: ActiveRun | undefined;
-    const t = setup({
-      restarting: () => restarting,
-      ask: async () => {
-        calls++;
-        if (calls === 1) {
-          run = t.runs.get("run1")!;
-          run.budget.deadlineAt = 0;
-          restarting = true;
-          throw new Error("connection reset");
-        }
-        restarting = false;
-        return { text: "after restart", isQuestion: false, compacted: false };
-      },
-    });
-    const s = new FakeSurface();
-    const before = Date.now();
-    assert.equal(await t.runTurn(s, req()), "answered");
-    assert.equal(calls, 2);
-    assert.equal(t.restarts(), 1);
-    assert.ok(run!.budget.deadlineAt >= before + 60_000);
-    assert.equal(s.replies[0].markdown, "after restart");
-  });
-
   it("uses the scope's config unless the request overrides it", async () => {
-    const scope: ScopeConfig = { agent: "build-linear", tools: ["linear"], customPrompt: "be brief" };
+    const scope: ScopeConfig = { agent: "review", tools: ["linear"], customPrompt: "be brief" };
     const t = setup({ scope });
     await t.runTurn(new FakeSurface(), req());
-    assert.equal(t.asks[0].agent, "build-linear");
+    assert.equal(t.asks[0].agent, "review");
     assert.deepEqual(t.asks[0].tools, ["linear"]);
     assert.equal(t.asks[0].ctx?.customPrompt, "be brief");
 
@@ -255,14 +202,6 @@ describe("runTurn", () => {
     assert.deepEqual(t.asks[0].analytics, { userId: "U1", channelId: "scope1", channelName: "lobby", threadKey: "t1" });
   });
 
-  it("waits out a restart before starting when asked to", async () => {
-    let restarting = true;
-    const t = setup({ restarting: () => restarting });
-    t.deps.waitForRestart = async () => { restarting = false; };
-    const s = new FakeSurface();
-    assert.equal(await t.runTurn(s, req({ waitForRestart: true })), "answered");
-    assert.ok(!s.events.includes("restarting"));
-  });
 });
 
 /** An ask that stays pending until the test settles it. */
@@ -337,7 +276,6 @@ describe("runTurn threads", () => {
     assert.equal(await second, "stopped");
     assert.equal(p.waiting.length, 1);
     assert.deepEqual(b.events, ["queued", "stopped"]);
-    assert.ok(t.serverAborts.length > 0);
 
     assert.equal(t.stopThread("t1"), false);
   });
@@ -377,9 +315,9 @@ describe("queued attachments", () => {
     assert.deepEqual(t.asks.map(a => a.files), [[file], []]);
   });
 
-  it("leaves files eligible after a failed, capped, retired or thrown turn", async () => {
+  it("leaves files eligible after a failed, capped or thrown turn", async () => {
     const prepareAttachments = async () => ({ files: [], onSuccess: () => assert.fail("marked as delivered") });
-    for (const flags of [{ failed: true }, { capped: true }, { deadSession: true }]) {
+    for (const flags of [{ failed: true }, { capped: true }]) {
       const t = setup({ ask: async () => ({ text: "partial", isQuestion: false, compacted: false, ...flags }) });
       await t.runTurn(new FakeSurface(), req({ prepareAttachments }));
     }

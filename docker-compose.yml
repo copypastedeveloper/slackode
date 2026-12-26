@@ -5,11 +5,10 @@ services:
     volumes:
       - repo-cache:/app/repo
       - repos-cache:/app/repos
-      - opencode-data:/home/appuser/.local/share/opencode
-      - opencode-local:/app/opencode-data
+      - opencode-data:/home/appuser/.local/share/slackode
       - knowledge-cache:/app/knowledge
     environment:
-      - SESSIONS_DB_PATH=/home/appuser/.local/share/opencode/sessions.db
+      - SESSIONS_DB_PATH=/home/appuser/.local/share/slackode/sessions.db
       - REPO_DIR=/app/repo
       - TOOLS_SEED_PATH=/app/tools.json
       - KNOWLEDGE_DIR=/app/knowledge
@@ -35,6 +34,6 @@ services:
 volumes:
   repo-cache:
   repos-cache:
+  # Keep the existing application volume identity across upgrades.
   opencode-data:
-  opencode-local:
   knowledge-cache:

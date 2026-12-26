@@ -1,4 +1,4 @@
-"""Apply OpenCode-style text patches to an approved worktree. Never invoke a shell."""
+"""Apply text patches to an approved worktree. Never invoke a shell."""
 from collections.abc import Callable
 import base64
 import os

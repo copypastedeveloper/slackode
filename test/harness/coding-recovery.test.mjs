@@ -136,13 +136,13 @@ async function bot(index) {
       const session = await coding.createCodingSession(thread, user, channel, "code", "example", undefined, identity);
       assert.equal(await ask(description), "Plan 857");
       assert.deepEqual(calls, ["inspect"]);
-      assert.ok(db.offerCodingPlan(thread, channel, session.opencodeSessionId, "code", "expired"));
+      assert.ok(db.offerCodingPlan(thread, channel, session.sessionId, "code", "expired"));
       await coding.destroyAllCodingSessions();
       assert.equal((await coding.resumeCodingSession(owner)).approved, false);
       assert.equal(current().status, "planning");
       assert.equal(db.decideCodingPlan(thread, channel, "expired", "approve"), false);
       await assert.rejects(coding.createCodingSessionPR(thread), /Approve the current plan/);
-      assert.ok(db.offerCodingPlan(thread, channel, session.opencodeSessionId, "code", "block"));
+      assert.ok(db.offerCodingPlan(thread, channel, session.sessionId, "code", "block"));
       assert.ok(db.decideCodingPlan(thread, channel, "block", "approve"));
       phase = "code";
       const root = session.worktreePath;
@@ -153,12 +153,12 @@ async function bot(index) {
       assert.deepEqual(calls, ["inspect", "edit"]);
       db.setChannelTools(channel, "room", []);
       assert.equal(readFileSync(join(root, "draft.txt"), "utf8"), "Saved code 571");
-      rememberFiles("coding", thread, session.opencodeSessionId, ["F_ONE"]);
+      rememberFiles("coding", thread, session.sessionId, ["F_ONE"]);
       const saved = sql.prepare("SELECT * FROM harness_coding_drafts").get();
       assert.ok(saved.iv && saved.tag);
       assert.doesNotMatch(saved.payload, /Edited source|Saved code|draft.txt/);
       assert.equal(answers.length, 0);
-      assert.ok(db.offerCodingPR(thread, channel, session.opencodeSessionId, "old-pr"));
+      assert.ok(db.offerCodingPR(thread, channel, session.sessionId, "old-pr"));
       await coding.destroyAllCodingSessions();
       assert.equal(db.getCodingSession(thread).status, "suspended");
       assert.ok(!current());
@@ -191,7 +191,7 @@ async function bot(index) {
       // This application container has no access to the original Docker daemon.
       db.getDb().prepare(`INSERT INTO harness_coding_commands
         (thread_key, session_id, candidate, token, daemon) VALUES (?, ?, 'old', 'fixture', 'missing')`)
-        .run(thread, saved.opencode_session_id);
+        .run(thread, saved.session_id);
       await assert.rejects(coding.resumeCodingSession(owner), /may still be running/);
       assert.equal(db.getCodingSession(thread).status, "suspended");
       db.getDb().prepare("DELETE FROM harness_coding_commands WHERE token='fixture'").run();
@@ -230,8 +230,8 @@ async function bot(index) {
     const session = current();
     assert.equal(session.status, "active");
     assert.equal(db.claimCodingPR(thread, channel, "old-pr"), false);
-    assert.equal(session.opencodeSessionId, saved.opencode_session_id);
-    assert.deepEqual([...attachedFiles("coding", thread, session.opencodeSessionId)], ["F_ONE"]);
+    assert.equal(session.sessionId, saved.session_id);
+    assert.deepEqual([...attachedFiles("coding", thread, session.sessionId)], ["F_ONE"]);
     await assert.rejects(() => coding.resumeCodingSession(owner));
     assert.equal(answers.length, index === 2 ? 2 : 1);
     const root = session.worktreePath;
@@ -290,7 +290,7 @@ function verify() {
         env: {
           PATH: process.env.PATH, HOME: tmp, HARNESS_PYTHON: process.env.HARNESS_PYTHON,
           SESSIONS_DB_PATH: join(tmp, "app.db"), HARNESS_DB_PATH: join(tmp, "history.db"), LANCE_DIR: join(tmp, "vectors"),
-          AGENT_RUNTIME: index ? "opencode" : "harness", HARNESS_CODING_RECOVERY: "1", CONFIG_ENCRYPTION_KEY: "bd".repeat(32),
+          HARNESS_CODING_RECOVERY: "1", CONFIG_ENCRYPTION_KEY: "bd".repeat(32),
           GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: "file",
           PROVIDER: "amazon-bedrock", MODEL: model, AWS_REGION: "us-east-1",
           AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", FIXTURE_KEY: "fixture-secret",

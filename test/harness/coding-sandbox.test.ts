@@ -27,9 +27,9 @@ function session(thread: string) {
   mkdirSync(root);
   writeFileSync(join(root, "source"), "original");
   db.saveCodingSession({ threadKey: thread, userId: "U", channelId: "C", repoName: "demo",
-    branch: thread, worktreePath: root, port: 0 });
+    branch: thread, worktreePath: root });
   const sessionId = newHarnessSession("coding", "C", thread);
-  db.updateCodingSessionOpencode(thread, sessionId);
+  db.bindCodingSession(thread, sessionId);
   db.updateCodingSessionStatus(thread, "active");
   const next = (): CodingCommand => ({ thread, sessionId, phase: "active",
     candidate: reserveHistory(sessionId, bindingFor(sessionId)).target });

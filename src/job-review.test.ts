@@ -87,11 +87,12 @@ test("manual, legacy, incomplete, failed and pending-owner runs cannot trigger r
   const incomplete = jobs.startRun(job.id, job.revision);
   const failure = jobs.startRun(job.id, job.revision);
   jobs.finishRun(failure, "error", { error: "failed" });
-  const pending = draft("pending", { ownerPending: true });
+  const pending = draft("pending");
+  getDb().prepare("UPDATE scheduled_jobs SET owner_pending=1 WHERE id=?").run(pending.job.id);
   for (const id of [manual, incomplete, failure, pending.id]) {
     assert.equal(await reviewJobRun(Action.JOB_POST, id, "owner", client), undefined);
   }
-  assert.equal((await runJob(pending.job, client, { manual: true })).status, "skipped");
+  assert.equal((await runJob(jobs.getJob("pending")!, client, { manual: true })).status, "skipped");
   assert.equal(jobs.getRecentRuns(pending.job.id).length, 1);
   assert.equal(posts.length, 0);
   assert.equal(jobs.getJob(job.name)?.revision, job.revision);

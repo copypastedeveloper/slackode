@@ -4,24 +4,24 @@ import { askQuestion } from "./agents/client.js";
 import { recordCodingCommit } from "./agents/coding-drafts.js";
 import { requireIdleCodingCommand } from "./agents/coding-sandbox.js";
 import type { CodingSession } from "./coding-session.js";
-import { BOT_MANAGED_PATHS, HOSTNAME } from "./constants.js";
+import { BOT_MANAGED_PATHS } from "./constants.js";
 import { getCodingSession, getRepo, getUserGithubPAT, hasRole, SessionStatus } from "./sessions.js";
 import { sessionWorktree } from "./worktrees.js";
 
 const execute = promisify(execFile);
 
 async function describe(session: CodingSession, userId: string, diff: string, signal: AbortSignal) {
-  if (!session.opencodeSessionId || !diff) return;
+  if (!diff) return;
   try {
     const result = await askQuestion({
-      sessionId: session.opencodeSessionId, mode: "description", abortSignal: signal,
+      sessionId: session.sessionId, mode: "description", abortSignal: signal,
       analytics: { userId, channelId: session.channelId, threadKey: session.threadKey },
       question: "Write a pull request description for the changes you just made. " +
         "Include a '## Summary' section explaining WHAT was changed and WHY. " +
         "Then a '## Changes' section with a bullet list of files and what was done in each. " +
         "Keep it concise. Do NOT include code snippets. Do NOT use tools — just write the description.\n\n" +
         `Diff:\n\`\`\`\n${diff.slice(0, 8000)}\n\`\`\``,
-      customClient: session.client, customBaseUrl: `http://${HOSTNAME}:${session.port}`, isNewSession: false,
+      isNewSession: false,
     });
     if (!result.failed) return result.text.trim();
   } catch {
@@ -50,7 +50,7 @@ export async function publishCodingPR(session: CodingSession, userId: string, ti
     signal.throwIfAborted();
     const active = getCodingSession(threadKey);
     const current = getRepo(row.repo_name);
-    if (active?.status !== SessionStatus.ACTIVE || active.opencode_session_id !== session.opencodeSessionId ||
+    if (active?.status !== SessionStatus.ACTIVE || active.session_id !== session.sessionId ||
         active.branch !== branch || active.worktree_path !== cwd || !current?.enabled ||
         current.url !== repo?.url || current.dir !== repo.dir || !hasRole(userId, "developer") ||
         user?.token !== getUserGithubPAT(userId)?.token) {

@@ -1,3 +1,4 @@
+import { surfaceCanSchedule } from "../surfaces/registry.js";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -9,7 +10,6 @@ import { allowsMcpTool, getEnabledTools, getToolFromDb, parseAllowedTools, type 
 import { getEffectiveTools } from "../db/channels.js";
 import { memoryScopes } from "../db/memory.js";
 import { discover, openMcp } from "../mcp/list-tools.js";
-import { NO_SCHEDULER_AGENT } from "../constants.js";
 import type { AskQuestionOpts, Mode } from "./client.js";
 import type { RepoAgent } from "./guidance.js";
 import type { Binding } from "./runtime.js";
@@ -65,11 +65,10 @@ export function accessFor(binding: Binding, opts: AskQuestionOpts, mode: Mode, p
   const readOnly = process.env.HARNESS_READ_ONLY === "1" || qaList !== undefined;
   const reads = readOnly ? reviewedReads(qaList ?? "") : undefined;
   const enabled = getEnabledTools().map(t => t.name);
-  const noScheduler = opts.agent === NO_SCHEDULER_AGENT || opts.agent?.startsWith(NO_SCHEDULER_AGENT + "-");
   return {
     ...binding, surface, repo: opts.repo?.name, requester: ctx?.requester.id,
     permits: profile?.allows,
-    scheduler: !readOnly && !noScheduler && mode === "qa" && surface === "slack" && !!ctx?.requester.id,
+    scheduler: !readOnly && !opts.agent?.startsWith("build-noscheduler") && surfaceCanSchedule(surface) && mode === "qa" && surface === "slack" && !!ctx?.requester.id,
     privateReply: surface === "slack" && ctx?.place.id === binding.scope && ctx.place.kind === "dm",
     memoryWrite: !readOnly && (mode === "qa" || mode === "code"),
     approvedCoding: mode === "code",
@@ -138,7 +137,6 @@ function builtin(name: Builtin) {
   }
   if (name === "knowledge") env.LANCE_DIR = join(env.LANCE_DIR ?? dirname(getDb().name), ".harness-lance");
   const args = source ? ["--import", "tsx", path] : [path];
-  if (name === "scheduler") args.push("--bound-requester");
   const connecting = discover(new StdioClientTransport({
     command: process.execPath, args, env, stderr: "ignore",
   }));

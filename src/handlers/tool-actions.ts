@@ -1,7 +1,6 @@
 import type { App, BlockAction, ButtonAction } from "@slack/bolt";
 import { Action, OAUTH_COMPLETE_MODAL_CALLBACK } from "../constants.js";
 import { getToolFromDb, hasRole } from "../sessions.js";
-import { restartServer } from "../opencode-server.js";
 import { completeOAuthExchange } from "./tool-commands.js";
 import {
   openConfigureModal, retryConfigureModal, saveConfigureSubmission, TOOL_CONFIGURE_MODAL_CALLBACK,
@@ -111,14 +110,13 @@ export function registerToolActions(app: App) {
     if (viewId) await retryConfigureModal(client, viewId, toolName);
   });
 
-  // Configure-tools modal submission → save allowlist + restart
+  // Configure-tools modal submission → save allowlist
   app.view(TOOL_CONFIGURE_MODAL_CALLBACK, async ({ ack, view, body, client }) => {
     await ack();
     if (!hasRole(body.user.id, "admin")) return;
     const result = saveConfigureSubmission(view);
     if (!result) return;
     const { toolName, selected, all } = result;
-    const elapsed = await restartServer();
     const summary = all.length > 0 && selected.length === all.length
       ? `all ${all.length} tools`
       : `${selected.length} of ${all.length} tools${selected.length ? " (" + selected.join(", ") + ")" : ""}`;
@@ -127,7 +125,7 @@ export function registerToolActions(app: App) {
     if (dm.channel?.id) {
       await client.chat.postMessage({
         channel: dm.channel.id,
-        text: `:gear: \`${toolName}\` now exposes ${summary}. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`,
+        text: `:gear: \`${toolName}\` now exposes ${summary}.`,
       });
     }
   });

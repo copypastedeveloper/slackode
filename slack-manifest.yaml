@@ -1,6 +1,6 @@
 display_information:
   name: Slackode
-  description: Ask questions about your codebase. Powered by OpenCode.
+  description: Ask questions about your codebase. Powered by Pydantic AI Harness.
   background_color: "#1a1a2e"
 
 features:

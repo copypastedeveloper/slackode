@@ -7,7 +7,7 @@ import {
   type RepoRow,
 } from "./sessions.js";
 import { generateContext } from "./context-gen.js";
-import { cleanRepoConfig, removeLegacySkillIndex, restoreMissingSkills } from "./repo-config.js";
+import { cleanRepoConfig, restoreMissingSkills } from "./repo-config.js";
 import { syncMode } from "./worktrees.js";
 import type { RepoInfo } from "./context-prefix.js";
 
@@ -79,41 +79,6 @@ function pullRepo(dir: string): void {
 }
 
 /**
- * Ensure the .opencode/rules/ directory exists and copy base rule files
- * into the repo (same as entrypoint.sh does for the default repo).
- */
-function ensureRulesDir(dir: string): void {
-  removeLegacySkillIndex(dir);
-  const rulesDir = path.join(dir, ".opencode/rules");
-  mkdirSync(rulesDir, { recursive: true });
-
-  // Copy base rules from /app/.opencode/rules/ if they exist
-  const baseRulesDir = "/app/.opencode/rules";
-  if (existsSync(baseRulesDir)) {
-    const files = getBaseRuleFiles(baseRulesDir);
-    if (files.length > 0) {
-      try {
-        execFileSync("cp", ["-n", ...files, rulesDir], {
-          encoding: "utf-8",
-        });
-      } catch {
-        // Non-fatal — base rules may not exist in dev environments
-      }
-    }
-  }
-}
-
-function getBaseRuleFiles(dir: string): string[] {
-  try {
-    return execFileSync("find", [dir, "-maxdepth", "1", "-name", "*.md", "-type", "f"], {
-      encoding: "utf-8",
-    }).trim().split("\n").filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-/**
  * Initialize the repo manager on startup.
  * Seeds the default repo from env if the DB repos table is empty.
  * Ensures all enabled repos are cloned and have context generated.
@@ -160,13 +125,11 @@ export async function initRepos(): Promise<void> {
         console.warn(`[repo-manager] Could not restore previously removed skills for ${repo.name}`);
       }
     }
-    ensureRulesDir(repo.dir);
   }
 }
 
 /**
  * Add a new repo. Clones it and registers it in the DB.
- * Writes opencode.json and generates initial context.
  */
 export async function addRepo(name: string, url: string): Promise<void> {
   const dir = path.join(REPOS_BASE_DIR, sanitizeName(name));
@@ -181,7 +144,6 @@ export async function addRepo(name: string, url: string): Promise<void> {
   const isDefault = getEnabledRepos().length === 0;
   upsertRepo(name, url, dir, isDefault);
 
-  ensureRulesDir(dir);
 
   // Generate context for the new repo (non-blocking)
   generateContext(dir, name).catch((err) => {
@@ -220,7 +182,7 @@ export function otherRepositories(primary: string, enabled = getEnabledRepos()) 
 
 /**
  * Resolve which repo a channel should use.
- * Returns the RepoInfo needed by the OpenCode prompt builder.
+ * Returns the RepoInfo needed by the Harness prompt builder.
  */
 export function resolveRepoForChannel(channelId: string): RepoInfo | undefined {
   const channelRepoName = getChannelRepo(channelId);

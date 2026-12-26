@@ -7,10 +7,8 @@ import type { WebClient } from "@slack/web-api";
 import type { KnownBlock } from "@slack/types";
 import { Action, TURN_SLOW_CHECK_MS } from "../constants.js";
 import { askForShorterResponse, type AskQuestionOpts } from "../agents/client.js";
+import { MIGRATION_NOTICE } from "../agents/runtime.js";
 import { getRun } from "../run-registry.js";
-import { listJobs, reassignJobOwner } from "../db/jobs.js";
-import { runJob } from "../job-runner.js";
-import { isHarness } from "../agents/runtime.js";
 import { slackThreadKey, type SlackThread } from "../db/slack-threads.js";
 import { createProgressUpdater } from "../utils/progress.js";
 import { formatResponse, plainSlackParts } from "../utils/formatting.js";
@@ -22,7 +20,7 @@ export interface SlackSurfaceOpts extends SlackThread {
   placeholderTs: string;
   /** Hand the placeholder to final delivery or retire it before a terminal edit. */
   finishQuestion?: () => void;
-  /** The requester; scheduled jobs created during the turn are reassigned to them. */
+  /** Attribute any follow-up shortening call to the requester. */
   userId?: string;
 }
 
@@ -36,7 +34,6 @@ export class SlackSurface implements Surface {
   private readonly progressUpdater;
   private slowCheckTimer?: ReturnType<typeof setTimeout>;
   private slowCheckTs?: string;
-  private jobIdsBefore = new Set<string>();
 
   constructor(private readonly opts: SlackSurfaceOpts) {
     this.threadKey = slackThreadKey(opts);
@@ -44,11 +41,6 @@ export class SlackSurface implements Surface {
     // The Stop / Keep going buttons carry this value back to src/index.ts.
     this.runKey = slackThreadKey({ ...opts, threadTs: opts.placeholderTs });
     this.progressUpdater = createProgressUpdater(opts.client, opts.channel, opts.placeholderTs);
-  }
-
-  async restarting(): Promise<void> {
-    this.opts.finishQuestion?.();
-    await this.updatePlaceholder("_I'm reconfiguring right now. Please try again in a few seconds._");
   }
 
   async queued(): Promise<void> {
@@ -60,9 +52,6 @@ export class SlackSurface implements Surface {
   }
 
   begin(): void {
-    // Snapshot existing jobs so we can detect any the agent creates during this
-    // session and correct their (model-supplied) owner to the real requester.
-    this.jobIdsBefore = new Set(listJobs().map((j) => j.id));
     this.slowCheckTimer = setTimeout(() => { void this.postSlowCheck(); }, TURN_SLOW_CHECK_MS);
   }
 
@@ -98,19 +87,16 @@ export class SlackSurface implements Surface {
     const { client, channel, threadTs, placeholderTs, userId } = this.opts;
     const analytics = userId ? { userId, channelId: channel, threadKey: this.threadKey } : undefined;
     if (this.pendingId) {
+      // The notice is added after inference, so it isn't in the model's history.
+      const notice = markdown.startsWith(MIGRATION_NOTICE) ? MIGRATION_NOTICE : "";
       await deliverSlackReply(client, this.pendingId, replace => askForShorterResponse({
-        sessionId, analytics, onCommit: answer => replace(this.render(answer.text.trim(), capped)),
+        sessionId, analytics, onCommit: answer => replace(this.render(notice + answer.text.trim(), capped)),
       }));
     } else {
       this.opts.finishQuestion?.();
       const rawMarkdown = this.render(markdown, capped);
       await safePostResponse({ client, channel, threadTs, placeholderTs, rawMarkdown, qa: { sessionId, analytics } });
     }
-
-    // If the agent scheduled a job this session, its owner (created_by) was
-    // model-supplied and may be wrong. Correct it to the real requester and fire
-    // the deferred review run so the confirmation DM reaches the right person.
-    if (!isHarness(sessionId)) await reconcilePendingJobOwnership(this.jobIdsBefore, userId, threadTs, client);
   }
 
   private async updatePlaceholder(text: string): Promise<void> {
@@ -143,59 +129,6 @@ export class SlackSurface implements Surface {
       }
     } catch (err) {
       console.warn("[run-control] Failed to post slow-check message:", err);
-    }
-  }
-}
-
-/**
- * Jobs created conversationally record a model-supplied owner (see the
- * scheduler MCP) and are flagged owner_pending with their first run deferred.
- * After the session, reassign any such new job to the authoritative requesting
- * user and fire its review run — the review posts only to the owner's DM
- * (probation), so this both fixes ownership and routes the confirmation DM
- * to the person who actually asked.
- *
- * Attribution: a new owner_pending job is claimed by this session when its
- * recorded thread_ts matches this thread (the reliable case — there is exactly
- * one Thread ID in context, so the model can't confuse it the way it confuses
- * user IDs). Jobs stamped with a *different* thread belong to a concurrent
- * session and are left alone. A job with no thread falls back to the
- * "created during this session's window" heuristic.
- */
-async function reconcilePendingJobOwnership(
-  before: Set<string>,
-  userId: string | undefined,
-  threadTs: string,
-  client: WebClient,
-): Promise<void> {
-  if (!userId) return;
-  let pending;
-  try {
-    pending = listJobs().filter((j) => {
-      if (!j.owner_pending || before.has(j.id)) return false;
-      // Thread-tagged jobs: claim only our own thread's, ignore other threads'.
-      if (j.thread_ts) return j.thread_ts === threadTs;
-      // Untagged (model omitted Thread ID): fall back to the session window.
-      return true;
-    });
-  } catch (err) {
-    console.error("[jobs] ownership reconcile: listJobs failed:", err);
-    return;
-  }
-  for (const job of pending) {
-    try {
-      if (job.created_by !== userId) {
-        console.log(`[jobs] correcting owner of ${job.name}: ${job.created_by} -> ${userId}`);
-      }
-      const fresh = reassignJobOwner(job.id, userId);
-      if (fresh?.enabled) {
-        // Fire-and-forget: the review run spawns its own session and DMs the owner.
-        runJob(fresh, client).catch((err) =>
-          console.error(`[jobs] deferred review run for ${fresh.name} failed:`, err),
-        );
-      }
-    } catch (err) {
-      console.error(`[jobs] ownership reconcile failed for ${job.name}:`, err);
     }
   }
 }

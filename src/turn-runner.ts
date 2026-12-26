@@ -9,12 +9,8 @@ import type { ScopeConfig } from "./scope-config.js";
 
 export interface TurnRunnerDeps {
   ask: (opts: AskQuestionOpts) => Promise<AskResult>;
-  abortServerSide: (sessionId: string) => Promise<void>;
-  isRestarting: (threadKey: string, scopeId: string) => boolean;
-  waitForRestart: () => Promise<void>;
   sessions: {
     getOrCreate: (threadKey: string, scopeId: string) => Promise<{ sessionId: string; isNew: boolean }>;
-    remove: (threadKey: string) => void;
     isCompacted: (threadKey: string) => boolean;
     setCompacted: (threadKey: string, compacted: boolean) => void;
   };
@@ -42,13 +38,11 @@ export interface TurnRequest {
   agent?: string;
   tools?: string[];
   repo?: RepoInfo;
-  /** Wait out an OpenCode restart instead of returning "restarting". */
-  waitForRestart?: boolean;
 }
 
-export type TurnOutcome = "answered" | "stopped" | "restarting";
+export type TurnOutcome = "answered" | "stopped";
 
-/** Turns in one thread share an OpenCode session, so they run one at a time. */
+/** Turns in one thread share one session, so they run one at a time. */
 interface Thread {
   /** Settles when the last queued turn finishes. */
   tail: Promise<void>;
@@ -61,7 +55,7 @@ interface Thread {
 export function createTurnRunner(deps: TurnRunnerDeps) {
   const threads = new Map<string, Thread>();
 
-  const stop = (run: ActiveRun) => requestStop(run, deps.abortServerSide);
+  const stop = (run: ActiveRun) => requestStop(run);
 
   async function runTurn(surface: Surface, request: TurnRequest): Promise<TurnOutcome> {
     let t = threads.get(surface.threadKey);
@@ -99,14 +93,6 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
   }
 
   async function runNext(surface: Surface, request: TurnRequest, t: Thread, generation: number): Promise<TurnOutcome> {
-    while (deps.isRestarting(surface.threadKey, surface.scopeId)) {
-      if (!request.waitForRestart) {
-        await surface.restarting?.();
-        return "restarting";
-      }
-      await deps.waitForRestart();
-    }
-
     const { threadKey, runKey } = surface;
     const { sessionId, isNew } = await deps.sessions.getOrCreate(threadKey, surface.scopeId);
 
@@ -178,15 +164,7 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
           result = await deps.ask(askOpts);
         } catch (err) {
           const aborted = err instanceof Error && err.message === "Session aborted";
-          if (!(run.stopRequested && aborted)) {
-            // If the server is restarting (tool config change killed it mid-flight),
-            // wait for the restart to finish and retry once.
-            if (!deps.isRestarting(surface.threadKey, surface.scopeId)) throw err;
-            surface.progress?.("_Reconfiguring... I'll pick back up in a moment._");
-            await deps.waitForRestart();
-            budget.deadlineAt = Date.now() + deps.turnCapMs;
-            result = await deps.ask(askOpts);
-          }
+          if (!(run.stopRequested && aborted)) throw err;
         }
       }
     } finally {
@@ -194,12 +172,6 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
       // A turn that didn't answer still owes the full instructions to the next one.
       if (needsFullContext && (!result || result.failed || run.stopRequested)) {
         deps.sessions.setCompacted(threadKey, true);
-      }
-      if (run.stopRequested) {
-        // The prompt can reach the server after Stop's abort (e.g. while the
-        // stream was opening), so abort again before the next turn can start.
-        await run.serverAbort;
-        await deps.abortServerSide(sessionId).catch(() => {});
       }
       await surface.end?.();
     }
@@ -209,20 +181,13 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
       return "stopped";
     }
 
-    // Wedged session (never started the turn): retire the thread mapping so the
-    // next question gets a fresh session instead of piling up behind the zombie.
-    if (result.deadSession) {
-      deps.sessions.remove(threadKey);
-      console.warn(`[run-control] Retired wedged session mapping for ${surface.kind} thread ${threadKey} (session ${sessionId})`);
-    }
-
     // If compaction occurred during this response, flag the session so the
     // next message re-sends the full behavioral instructions.
     if (result.compacted) {
       deps.sessions.setCompacted(threadKey, true);
     }
 
-    if (!result.failed && !result.capped && !result.deadSession) onSuccess?.();
+    if (!result.failed && !result.capped) onSuccess?.();
     await surface.reply(result.text, { sessionId, capped: !!result.capped, failed: !!result.failed });
     return "answered";
   }

@@ -8,7 +8,6 @@ import {
   setToolAllowedTools, parseAllowedTools,
   hasRequiredToolKey, type UpsertToolOpts, type ToolRow,
 } from "../sessions.js";
-import { restartServer } from "../opencode-server.js";
 import { MCPOAuthProvider } from "../mcp/oauth-provider.js";
 import { configureButtonBlock } from "./tool-configure.js";
 import { Action } from "../constants.js";
@@ -17,7 +16,7 @@ import { hasRole } from "../db/permissions.js";
 import { markSetupMessage } from "../db/slack-threads.js";
 import { pendingWrites, reconcileWrite, writeLabel } from "../agents/tool-writes.js";
 
-/** Would this tool be included in the generated config? */
+/** Is this registration enabled with the required key? */
 function isToolActive(tool: ToolRow): boolean {
   return !!tool.enabled && (tool.auth_type === "oauth" || hasRequiredToolKey(tool, getToolKey(tool)));
 }
@@ -85,7 +84,7 @@ async function initiateOAuthFlow(toolName: string, serverUrl: string): Promise<O
     const result = await auth(provider, { serverUrl });
 
     if (result === "AUTHORIZED") {
-      return { text: `Tool \`${toolName}\` is already authorized. _Reconfiguring..._` };
+      return { text: `Tool \`${toolName}\` is already authorized.` };
     }
 
     if (authUrl) {
@@ -331,8 +330,7 @@ export async function advanceToolAdd(
       upsertTool(opts);
       addStates.delete(key);
       if (needsKey) return requestToolKey(state.name);
-      restartServer();
-      return `Tool \`${state.name}\` registered. _Reconfiguring..._`;
+      return `Tool \`${state.name}\` registered.`;
     }
     default:
       addStates.delete(key);
@@ -381,15 +379,9 @@ export async function completeOAuthExchange(
     await client.chat.postMessage({
       channel: channelId,
       thread_ts: threadTs,
-      text: `OAuth tokens stored for \`${toolName}\`. _Reconfiguring... this takes a few seconds._`,
-    });
-    const elapsed = await restartServer();
-    await client.chat.postMessage({
-      channel: channelId,
-      thread_ts: threadTs,
-      text: `Tool \`${toolName}\` authorized. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`,
+      text: `Tool \`${toolName}\` authorized.`,
       blocks: [
-        { type: "section", text: { type: "mrkdwn", text: `Tool \`${toolName}\` authorized. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_\nPick which of its tools to expose:` } },
+        { type: "section", text: { type: "mrkdwn", text: `Tool \`${toolName}\` authorized.\nPick which of its tools to expose:` } },
         configureButtonBlock(toolName),
       ],
     });
@@ -407,7 +399,6 @@ export async function completeOAuthExchange(
  * Handle `tool <subcommand>` commands from Slack.
  * Returns a reply string, or null if the command already replied or did not match.
  *
- * Pass the WebClient + channel so we can post restart status messages.
  */
 export async function handleToolCommand(
   command: string,
@@ -581,17 +572,11 @@ export async function handleToolCommand(
 
     if (/^(all|\*|clear)$/i.test(spec)) {
       setToolAllowedTools(name, null);
-      if (tool.enabled) {
-        await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: `All tools re-enabled for \`${name}\`. _Reconfiguring..._` });
-        const elapsed = await restartServer();
-        return `\`${name}\` now exposes all its tools. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
-      }
       return `\`${name}\` now exposes all its tools (allowlist cleared).`;
     }
 
     if (/^none$/i.test(spec)) {
       setToolAllowedTools(name, []);
-      if (tool.enabled) await restartServer();
       return `\`${name}\` now exposes no tools.`;
     }
     const list = spec.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
@@ -599,9 +584,7 @@ export async function handleToolCommand(
     setToolAllowedTools(name, list);
     const shown = list.map((t) => `\`${t}\``).join(", ");
     if (tool.enabled) {
-      await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: `Restricting \`${name}\` to ${list.length} tool${list.length === 1 ? "" : "s"}. _Reconfiguring..._` });
-      const elapsed = await restartServer();
-      return `\`${name}\` now exposes only: ${shown}. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
+      return `\`${name}\` now exposes only: ${shown}.`;
     }
     return `\`${name}\` allowlist set to: ${shown}. (Enable the tool to apply.)`;
   }
@@ -623,21 +606,7 @@ export async function handleToolCommand(
     const tool = getToolFromDb(name);
     if (!tool) return `Tool \`${name}\` not found.`;
 
-    const wasActive = tool.auth_type === "oauth"
-      ? isOAuthToolActive(name)
-      : isToolActive(tool);
     removeTool(name);
-
-    if (wasActive) {
-      await client.chat.postMessage({
-        channel: channelId,
-        thread_ts: threadTs,
-        text: `Tool \`${name}\` removed. _Reconfiguring... this takes a few seconds._`,
-      });
-      const elapsed = await restartServer();
-      return `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
-    }
-
     return `Tool \`${name}\` removed.`;
   }
 
@@ -658,15 +627,9 @@ export async function handleToolCommand(
       await client.chat.postMessage({
         channel: channelId,
         thread_ts: threadTs,
-        text: `API key stored for \`${name}\`. _Reconfiguring... this takes a few seconds._\n:warning: *Delete your message containing the API key for security.*`,
-      });
-      const elapsed = await restartServer();
-      await client.chat.postMessage({
-        channel: channelId,
-        thread_ts: threadTs,
-        text: `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`,
+        text: `API key stored for \`${name}\`. Delete your message containing the key.`,
         blocks: [
-          { type: "section", text: { type: "mrkdwn", text: `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_\nPick which of \`${name}\`'s tools to expose:` } },
+          { type: "section", text: { type: "mrkdwn", text: `API key stored for \`${name}\`. Delete your message containing the key.\nPick which of \`${name}\`'s tools to expose:` } },
           configureButtonBlock(name),
         ],
       });
@@ -686,15 +649,7 @@ export async function handleToolCommand(
 
     setToolEnabled(name, true);
 
-    if (isToolActive({ ...tool, enabled: 1 })) {
-      await client.chat.postMessage({
-        channel: channelId,
-        thread_ts: threadTs,
-        text: `Tool \`${name}\` enabled. _Reconfiguring... this takes a few seconds._`,
-      });
-      const elapsed = await restartServer();
-      return `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
-    }
+    if (isToolActive({ ...tool, enabled: 1 })) return `Tool \`${name}\` enabled.`;
 
     return `Tool \`${name}\` enabled. (No API key set — run \`tool set-key ${name} <key>\` to activate.)`;
   }
@@ -708,16 +663,6 @@ export async function handleToolCommand(
     if (!tool.enabled) return `Tool \`${name}\` is already disabled.`;
 
     setToolEnabled(name, false);
-
-    if (isToolActive(tool)) {
-      await client.chat.postMessage({
-        channel: channelId,
-        thread_ts: threadTs,
-        text: `Tool \`${name}\` disabled. _Reconfiguring... this takes a few seconds._`,
-      });
-      const elapsed = await restartServer();
-      return `Tools updated. Tool configuration refreshed. _(took ${elapsed.toFixed(1)}s)_`;
-    }
 
     return `Tool \`${name}\` disabled.`;
   }

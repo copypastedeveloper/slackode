@@ -12,38 +12,31 @@ const STOPPED = "Stopped. I won't take any further action on this.";
 interface HarnessOpts {
   linear?: LinearApi;
   getIdentity?: () => Promise<LinearIdentity>;
-  abortServerSide?: (sessionId: string) => Promise<void>;
   identityRetryDelaysMs?: number[];
 }
 
 function harness(overrides: HarnessOpts = {}) {
   const posted: Array<{ content: ActivityContent; ephemeral: boolean }> = [];
   const asks: AskQuestionOpts[] = [];
-  const aborts: string[] = [];
   const mappings = new Map<string, string>();
   const compacted = new Set<string>();
   let askImpl: (opts: AskQuestionOpts) => Promise<AskResult> = async () => ANSWER;
 
-  const abortServerSide = overrides.abortServerSide ?? (async (sessionId: string) => { aborts.push(sessionId); });
   const { runTurn, stopThread } = createTurnRunner({
     ask: (opts) => { asks.push(opts); return askImpl(opts); },
-    abortServerSide,
-    isRestarting: () => false,
-    waitForRestart: async () => {},
     sessions: {
       getOrCreate: async (key) => {
         const existing = mappings.get(key);
         if (existing) return { sessionId: existing, isNew: false };
-        mappings.set(key, `oc-${mappings.size + 1}`);
+        mappings.set(key, `harness_${mappings.size + 1}`);
         return { sessionId: mappings.get(key)!, isNew: true };
       },
-      remove: (key) => { mappings.delete(key); },
       isCompacted: (key) => compacted.has(key),
       setCompacted: (key, value) => { if (value) compacted.add(key); else compacted.delete(key); },
     },
     runs: { register: registerRun, get: getRun, remove: removeRun },
     // Linear's config comes from its scope like any other.
-    resolveScope: (surfaceId) => (surfaceId === "linear" ? { agent: "build-noscheduler-linear", tools: ["linear"] } : {}),
+    resolveScope: (surfaceId) => (surfaceId === "linear" ? { tools: ["linear"] } : {}),
     turnCapMs: 60_000,
   });
 
@@ -60,7 +53,6 @@ function harness(overrides: HarnessOpts = {}) {
   return {
     agent,
     asks,
-    aborts,
     mappings,
     compacted,
     durable: () => posted.filter((p) => !p.ephemeral).map((p) => p.content),
@@ -115,7 +107,7 @@ test("a mention posts a thought right away, then the answer", async () => {
   ]);
   const [ask] = h.asks;
   assert.equal(ask.question, "How are statements generated?");
-  assert.equal(ask.agent, "build-noscheduler-linear");
+  assert.equal(ask.agent, undefined);
   assert.equal(ask.isNewSession, true);
   assert.deepEqual(ask.tools, ["linear"]);
   assert.equal(ask.ctx?.surface.name, "Linear");
@@ -148,10 +140,12 @@ test("a reply continues the session, queued behind a running answer", async () =
 test("Stop aborts the run, and a reply sent after it waits for the abort", async () => {
   let releaseAbort!: () => void;
   const abortGate = new Promise<void>((r) => { releaseAbort = r; });
-  let abortCalls = 0;
-  // Only Stop's immediate abort is slow; the turn's follow-up abort returns at once.
-  const h = harness({ abortServerSide: () => (abortCalls++ === 0 ? abortGate : Promise.resolve()) });
-  h.setAsk((opts) => (opts.question.startsWith("How") ? hangUntilAborted(opts) : Promise.resolve(ANSWER)));
+  const h = harness();
+  h.setAsk(async opts => {
+    if (!opts.question.startsWith("How")) return ANSWER;
+    try { return await hangUntilAborted(opts); }
+    finally { await abortGate; }
+  });
 
   await h.agent.handle(created());
   await waitFor(() => h.asks.length === 1);
@@ -161,7 +155,7 @@ test("Stop aborts the run, and a reply sent after it waits for the abort", async
   void h.agent.handle(prompted("", { id: "stop-2", signal: "stop" }));
   void h.agent.handle(prompted("sent after stop"));
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(h.asks.length, 1, "nothing new may start while the server-side abort is pending");
+  assert.equal(h.asks.length, 1, "nothing new may start while the worker is draining");
 
   releaseAbort();
   await h.agent.idle();
@@ -173,16 +167,12 @@ test("Stop aborts the run, and a reply sent after it waits for the abort", async
   ]);
 });
 
-test("a stopped run is aborted again once it settles", async () => {
-  // askQuestion can dispatch the prompt after Stop's first abort has landed
-  // (Stop while the stream was opening), so the turn aborts once more.
-  const log: string[] = [];
-  const h = harness({ abortServerSide: async () => { log.push("abort"); } });
+test("a stopped turn discards a late worker response", async () => {
+  const h = harness();
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   h.setAsk(async () => {
     await gate;
-    log.push("settled");
     return ANSWER;
   });
 
@@ -192,7 +182,6 @@ test("a stopped run is aborted again once it settles", async () => {
   release();
   await h.agent.idle();
 
-  assert.deepEqual(log, ["abort", "settled", "abort"]);
   assert.deepEqual(h.durable().at(-1), { type: "response", body: STOPPED }, "the stopped turn's answer isn't posted");
 });
 

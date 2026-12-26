@@ -1,17 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { lstatSync, readdirSync, rmSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const present = (path: string) => lstatSync(path, { throwIfNoEntry: false });
-
-/** Older releases generated this index. Both engines now discover skills directly. */
-export function removeLegacySkillIndex(dir: string) {
-  for (const path of [".opencode", ".opencode/rules"]) {
-    if (present(join(dir, path))?.isSymbolicLink()) throw new Error("Linked worktree configuration directory");
-  }
-  rmSync(join(dir, ".opencode/rules/skills.md"), { force: true });
-}
 
 /** Older shared checkouts lost all of .agents during sync. Restore just tracked
  * skills from the index if that directory is absent. Never overwrite an existing file. */
@@ -25,7 +17,10 @@ export function restoreMissingSkills(dir: string) {
 /** Coding worktrees retain their agent profiles. Shared Q&A checkouts only
  * retain skill libraries, never repo-supplied agents, plugins or hooks. */
 export function cleanRepoConfig(dir: string, mode: "shared" | "coding") {
-  removeLegacySkillIndex(dir);
+  if (mode === "shared" && present(join(dir, ".agents"))?.isSymbolicLink()) rmSync(join(dir, ".agents"));
+  for (const path of [".opencode", ".agents", ".agents/rules"]) {
+    if (present(join(dir, path))?.isSymbolicLink()) throw new Error("Linked worktree configuration directory");
+  }
   const remove = (relative: string) => rmSync(join(dir, relative), { recursive: true, force: true });
   for (const name of ["plugin", "plugins", "opencode.json", ".opencode"]) remove(".opencode/" + name);
   if (mode === "coding") return;
@@ -39,17 +34,10 @@ export function cleanRepoConfig(dir: string, mode: "shared" | "coding") {
   const agents = join(dir, ".agents");
   if (present(agents)?.isDirectory()) {
     for (const entry of readdirSync(agents, { withFileTypes: true })) {
-      if (entry.name !== "skills" || !entry.isDirectory()) remove(join(".agents", entry.name));
+      if (!["skills", "rules"].includes(entry.name) || !entry.isDirectory()) remove(join(".agents", entry.name));
     }
   } else if (present(agents)) {
     remove(".agents");
-  }
-
-  // Refresh the bot's own plugin after every pull, including the hourly sync.
-  const plugin = "/app/.opencode/plugin/repo-scope.ts";
-  if (process.env.REPO_DIR && resolve(dir) === resolve(process.env.REPO_DIR) && existsSync(plugin)) {
-    mkdirSync(join(dir, ".opencode/plugin"), { recursive: true });
-    copyFileSync(plugin, join(dir, ".opencode/plugin/repo-scope.ts"));
   }
 }
 

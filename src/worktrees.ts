@@ -71,9 +71,9 @@ export function syncMode(dir: string, db?: Database.Database): "pull" | "linked"
     }
     const rows = db.prepare<[], Checkout>(`
       SELECT c.worktree_path, c.branch FROM coding_sessions c
-      JOIN harness_coding_drafts d ON c.thread_key=d.thread_key AND c.opencode_session_id=d.session_id
+      JOIN harness_coding_drafts d ON c.thread_key=d.thread_key AND c.session_id=d.session_id
       JOIN repos r ON r.name=c.repo_name AND r.enabled=1
-      WHERE c.status='suspended' AND c.port=0 AND c.opencode_session_id GLOB 'harness_*'
+      WHERE c.status='suspended' AND c.session_id GLOB 'harness_*'
         AND NOT EXISTS (SELECT 1 FROM harness_coding_commands x WHERE x.thread_key=c.thread_key)`);
     for (const row of rows.iterate()) {
       if (!existsSync(row.worktree_path)) continue;

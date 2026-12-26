@@ -6,7 +6,7 @@ import { downloadTurnFiles, type SlackFile } from "./slack-files.js";
 process.env.SESSIONS_DB_PATH = ":memory:";
 const { getDb } = await import("../db/index.js");
 const { saveSession, deleteSessionMapping } = await import("../db/sessions.js");
-const { saveCodingSession, updateCodingSessionOpencode } = await import("../db/coding.js");
+const { saveCodingSession, bindCodingSession } = await import("../db/coding.js");
 const { attachedFiles, rememberFiles } = await import("../db/session-files.js");
 
 function file(id: string): SlackFile {
@@ -90,15 +90,15 @@ describe("Slack turn attachments", () => {
   it("isolates coding and Q&A sessions and ignores late completions after replacement", () => {
     saveSession("t2", "qa1");
     rememberFiles("qa", "t2", "qa1", ["A"]);
-    saveCodingSession({ threadKey: "t2", userId: "U", channelId: "C", repoName: "repo", branch: "b", worktreePath: "/tmp", port: 1234 });
-    updateCodingSessionOpencode("t2", "code1");
+    saveCodingSession({ threadKey: "t2", userId: "U", channelId: "C", repoName: "repo", branch: "b", worktreePath: "/tmp" });
+    bindCodingSession("t2", "code1");
     assert.equal(attachedFiles("coding", "t2", "code1").size, 0);
     rememberFiles("coding", "t2", "code1", ["B"]);
     assert.deepEqual([...attachedFiles("qa", "t2", "qa1")], ["A"]);
     assert.deepEqual([...attachedFiles("coding", "t2", "code1")], ["B"]);
     deleteSessionMapping("t2");
     saveSession("t2", "qa2");
-    updateCodingSessionOpencode("t2", "code2");
+    bindCodingSession("t2", "code2");
     rememberFiles("qa", "t2", "qa1", ["C"]);
     rememberFiles("coding", "t2", "code1", ["D"]);
     assert.equal(attachedFiles("qa", "t2", "qa2").size, 0);

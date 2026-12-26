@@ -264,8 +264,8 @@ test("coding can inspect another repository while edits and pending diffs stay i
   const lookup = { tool: "read_repo_file", args: { repo: "contract", path: "id.txt" } };
   const history = (operation: string) => ({ tool: "git", args: { repo: "contract", operation } });
   writeFileSync(join(spec, "local-only.txt"), "uncommitted");
-  mkdirSync(join(spec, ".opencode/rules"), { recursive: true });
-  writeFileSync(join(spec, ".opencode/rules/repo-overview.md"), "unrequested-overview");
+  mkdirSync(join(spec, ".agents/rules"), { recursive: true });
+  writeFileSync(join(spec, ".agents/rules/repo-overview.md"), "unrequested-overview");
   const start = requests.length;
   steps.push(lookup, history("log"), "Plan");
   assert.equal((await ask("Check the contract")).text, "Plan");
@@ -310,19 +310,18 @@ test("real local coding worktree grants write tools only after approval", async 
   const key = "1700000000.000001";
   const session = await coding.createCodingSession(key, "U123", "room");
   try {
-    assert.equal(session.client, undefined);
     steps.push("My plan");
     const model = process.env.MODEL;
     process.env.MODEL = "gpt-5.2";
     const plan = await coding.askCodingQuestion({ session, question: "Plan the change", ctx })
       .finally(() => { process.env.MODEL = model; });
     assert.equal(plan.text, "My plan");
-    assert.ok(existsSync(join(session.worktreePath, ".opencode/rules/system.md")));
+    assert.ok(!existsSync(join(session.worktreePath, ".agents/rules/system.md")));
     const planning = JSON.stringify(requests.at(-1)!.messages);
     assert.match(planning, /Plan only/);
     assert.doesNotMatch(planning, /Do NOT provide implementation plans|only the factual codebase question/);
     assert.deepEqual(db.getDb().prepare("SELECT activity, input_tokens FROM turns WHERE session_id=?")
-      .get(session.opencodeSessionId), { activity: "planning", input_tokens: 12 });
+      .get(session.sessionId), { activity: "planning", input_tokens: 12 });
     const historyTool = requests.at(-1)!.tools!.find(t => t.function.name === "git");
     assert.ok(historyTool);
     assert.doesNotMatch(JSON.stringify(historyTool), /worktree/);
@@ -453,7 +452,7 @@ test("real local coding worktree grants write tools only after approval", async 
       assert.match(args, /pr\ncreate\n--draft/);
       assert.match(args, /Approved fixture change/);
       assert.deepEqual(db.getDb().prepare("SELECT activity, input_tokens FROM turns WHERE session_id=? ORDER BY id DESC LIMIT 2")
-        .all(session.opencodeSessionId), [{ activity: "description", input_tokens: 12 }, { activity: "code", input_tokens: 60 }]);
+        .all(session.sessionId), [{ activity: "description", input_tokens: 12 }, { activity: "code", input_tokens: 60 }]);
     } finally {
       process.env.PATH = previous;
     }
@@ -515,7 +514,7 @@ esac
   const ask = (question: string) => coding.askCodingQuestion({ session: coding.getActiveCodingSession(thread)!, ctx, question });
   steps.push("Plan", { tool: "write_file", args: { path: "change.txt", content: "first" } }, "Applied");
   await ask("Plan");
-  assert.ok(db.offerCodingPlan(thread, owner.channel, session.opencodeSessionId!, "code", "approved"));
+  assert.ok(db.offerCodingPlan(thread, owner.channel, session.sessionId!, "code", "approved"));
   assert.ok(db.decideCodingPlan(thread, owner.channel, "approved", "approve"));
   await ask("Implement");
   const publish = (done = false) => handlePR(thread, owner.user, undefined, done);
@@ -572,8 +571,8 @@ test("native worktree tools cannot modify a suspended, superseded or restricted 
   writeFileSync(source, "original\n");
   const sessionId = newHarnessSession("coding", "room", thread);
   db.saveCodingSession({ threadKey: thread, userId: "U123", channelId: "room", repoName: repo.name,
-    worktreePath: directory, agent: "writer", branch: "fixture", port: 0 });
-  db.updateCodingSessionOpencode(thread, sessionId);
+    worktreePath: directory, agent: "writer", branch: "fixture" });
+  db.bindCodingSession(thread, sessionId);
   db.updateCodingSessionStatus(thread, "active");
   t.after(() => { db.deleteCodingSession(thread); });
   const run = () => askQuestion({ sessionId, ctx, repo: { ...repo, dir: directory }, mode: "code",

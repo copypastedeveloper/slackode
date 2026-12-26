@@ -19,7 +19,6 @@ import { safePostResponse } from "../surfaces/slack.js";
 import { Action, BlockPrefix, CODING_CHOICES_PER_ROW } from "../constants.js";
 import { getEnabledRepos, getUserGithubToken } from "../sessions.js";
 import { resolveRepoForChannel } from "../repo-manager.js";
-import { runtimeFor } from "../agents/runtime.js";
 import { draftRecoveryEnabled } from "../agents/coding-drafts.js";
 import { slackIdentity } from "../db/slack-threads.js";
 
@@ -198,8 +197,8 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
       threadFiles = ctx.files;
     }
 
-    const attached = session.opencodeSessionId && threadFiles.length
-      ? attachedFiles("coding", threadTs, session.opencodeSessionId)
+    const attached = threadFiles.length
+      ? attachedFiles("coding", threadTs, session.sessionId)
       : undefined;
     const { files, keys } = await downloadTurnFiles(client, eventFiles, threadFiles, attached);
 
@@ -236,14 +235,12 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
       return;
     }
 
-    if (session.opencodeSessionId && !result.failed && !result.capped && !result.deadSession) {
-      rememberFiles("coding", threadTs, session.opencodeSessionId, keys);
-    }
+    rememberFiles("coding", threadTs, session.sessionId, keys);
 
     // Check if the session was cancelled/destroyed while the agent was working.
     // If so, discard the response silently — the cancel handler already notified the user.
     const stillActive = getActiveCodingSession(threadTs);
-    if (!stillActive || stillActive.opencodeSessionId !== session.opencodeSessionId ||
+    if (!stillActive || stillActive.sessionId !== session.sessionId ||
         stillActive.agent !== session.agent || stillActive.status !== session.status) {
       console.log(`[coding] Session ${threadTs} was destroyed while agent was working — discarding response.`);
       await client.chat.delete({ channel: channelId, ts: placeholderTs }).catch(() => {});
@@ -256,8 +253,8 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
     const buttons = isPlanning ? codingPlanButtons(threadTs, blockId) : codingPRButtons(threadTs, blockId);
     // Register before the Slack call so a late acknowledgement cannot revive
     // this offer after the next turn has already invalidated it.
-    if (!isPlanning && session.opencodeSessionId) {
-      offerCodingPR(threadTs, channelId, session.opencodeSessionId, blockId);
+    if (!isPlanning) {
+      offerCodingPR(threadTs, channelId, session.sessionId, blockId);
     }
 
     await safePostResponse({
@@ -267,8 +264,8 @@ export async function handleCodingMessage(opts: CodingMessageOpts): Promise<void
     });
 
     // After posting the plan, transition to awaiting approval
-    if (isPlanning && session.opencodeSessionId) {
-      offerCodingPlan(threadTs, channelId, session.opencodeSessionId, session.agent, blockId);
+    if (isPlanning) {
+      offerCodingPlan(threadTs, channelId, session.sessionId, session.agent, blockId);
     }
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
@@ -412,15 +409,15 @@ export async function handleApprove(
 
     // Check if the session was cancelled while the agent was executing
     const stillActive = getActiveCodingSession(threadTs);
-    if (!stillActive || stillActive.opencodeSessionId !== session.opencodeSessionId) {
+    if (!stillActive || stillActive.sessionId !== session.sessionId) {
       console.log(`[coding] Session ${threadTs} was destroyed during execution — discarding response.`);
       await client.chat.delete({ channel: channelId, ts: placeholder.ts! }).catch(() => {});
       return;
     }
 
     const prBlock = BlockPrefix.CODING_PR + randomUUID();
-    if (!result.failed && !result.capped && stillActive.opencodeSessionId) {
-      offerCodingPR(threadTs, channelId, stillActive.opencodeSessionId, prBlock);
+    if (!result.failed && !result.capped) {
+      offerCodingPR(threadTs, channelId, stillActive.sessionId, prBlock);
     }
     await safePostResponse({
       client, channel: channelId, threadTs, placeholderTs: placeholder.ts!,
@@ -549,7 +546,7 @@ async function createSessionAndProceed(opts: CodeStartOpts & { repoName?: string
   const startMsgTs = startMsg.ts!;
 
   try {
-    const installation = draftRecoveryEnabled() && runtimeFor(channelId) === "harness"
+    const installation = draftRecoveryEnabled()
       ? await slackIdentity(client, undefined, botUserId) : undefined;
     // Enrich the description with external context (Linear tickets, etc.) in parallel
     // with session creation — enrichment uses the Q&A server, session creation starts coding server

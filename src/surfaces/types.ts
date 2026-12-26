@@ -4,15 +4,13 @@
  */
 export interface Surface {
   readonly kind: string;
-  /** Conversation → OpenCode session mapping key; replies with the same key continue the session. */
+  /** Conversation → Harness session mapping key; replies with the same key continue the session. */
   readonly threadKey: string;
   /** Config scope (see src/scope-config.ts). For Slack, the channel ID. */
   readonly scopeId: string;
   /** Run registry key, so Stop / keep-waiting controls can find this run. */
   readonly runKey: string;
 
-  /** OpenCode is restarting, so the turn didn't run. */
-  restarting?(): Promise<void>;
   /** The turn is waiting behind an earlier turn in the same thread. */
   queued?(): Promise<void>;
   /** Called often; the surface should throttle. */

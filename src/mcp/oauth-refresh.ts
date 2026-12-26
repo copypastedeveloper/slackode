@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from "node:util";
 import { discoverOAuthServerInfo, refreshAuthorization, selectResourceURL } from "@modelcontextprotocol/sdk/client/auth.js";
 import { MCPOAuthProvider } from "./oauth-provider.js";
 import { getOAuthAccessToken, getOAuthState, getOAuthTools, getToolFromDb } from "../sessions.js";
-import { restartServer } from "../opencode-server.js";
 
 const REFRESH_THRESHOLD_MS = 5 * 60 * 1000;
 const refreshing = new Map<string, Promise<void>>();
@@ -83,7 +82,6 @@ export function startPeriodicTokenRefresh(intervalMs = 30 * 60 * 1000): void {
     const oauthTools = getOAuthTools();
     if (oauthTools.length === 0) return;
 
-    let anyRefreshed = false;
     for (const tool of oauthTools) {
       if (!tool.mcp_url) continue;
 
@@ -92,20 +90,7 @@ export function startPeriodicTokenRefresh(intervalMs = 30 * 60 * 1000): void {
 
       // Only refresh if token is expiring within the threshold
       if (stored.expiryDate !== null && stored.expiryDate - Date.now() < REFRESH_THRESHOLD_MS) {
-        const fresh = await ensureFreshToken(tool.name, tool.mcp_url);
-        if (fresh && fresh !== stored.accessToken) {
-          anyRefreshed = true;
-        }
-      }
-    }
-
-    // If any tokens were refreshed, restart to inject new tokens into config
-    if (anyRefreshed) {
-      console.log("[oauth] Tokens refreshed — restarting OpenCode server...");
-      try {
-        await restartServer();
-      } catch (err) {
-        console.error("[oauth] Restart after periodic refresh failed:", err);
+        await ensureFreshToken(tool.name, tool.mcp_url);
       }
     }
   }, intervalMs);

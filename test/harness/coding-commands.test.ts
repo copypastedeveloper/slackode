@@ -59,7 +59,7 @@ test("approved Bash outputs reach the next sandbox, the worktree and the diff wi
     Object.assign(process.env, {
       SESSIONS_DB_PATH: join(tmp, "sessions.db"), HARNESS_DB_PATH: join(tmp, "history.db"),
       LANCE_DIR: join(tmp, "vectors"), HF_CACHE_DIR: join(tmp, "hf"),
-      AGENT_RUNTIME: "harness", HARNESS_CODING_RECOVERY: "0", PROVIDER: "amazon-bedrock", MODEL: model, HARNESS_OPENAI_BASE_URL: "",
+      HARNESS_CODING_RECOVERY: "0", PROVIDER: "amazon-bedrock", MODEL: model, HARNESS_OPENAI_BASE_URL: "",
       AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "fixture",
       AWS_REGION: "us-east-1", AWS_DEFAULT_REGION: "us-east-1", AWS_CONFIG_FILE: "/dev/null",
       AWS_SHARED_CREDENTIALS_FILE: "/dev/null", AWS_PROFILE: "", AWS_BEARER_TOKEN_BEDROCK: "",

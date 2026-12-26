@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { harnessModel, opusModels, workerEnv } from "./provider.js";
+import { harnessModel, workerEnv } from "./provider.js";
 import type { RepoAgent } from "./guidance.js";
 
 test("provider configuration limits credentials and cross-provider overrides", () => {
@@ -67,12 +67,10 @@ test("Bedrock Opus effort can be tuned independently for Q&A without changing jo
       const profile: RepoAgent = { name: "support", instructions: "", rules: {}, allows: () => true, variant: "xhigh" };
       assert.equal(harnessModel("qa", profile).variant, "xhigh");
       assert.equal(harnessModel("job").variant, "high");
-      assert.equal(opusModels(MODEL)[MODEL]?.cost.cache_read, 0.22);
       process.env.HARNESS_OPUS_QA_EFFORT = "disabled";
       assert.throws(() => harnessModel("qa"), /Unsupported Opus/);
       process.env.MODEL = "us.anthropic.claude-sonnet-4-6";
       assert.equal(harnessModel("qa").variant, undefined);
-      assert.deepEqual(opusModels(process.env.MODEL), {});
     }
   } finally {
     process.env = original;

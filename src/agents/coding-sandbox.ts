@@ -151,7 +151,7 @@ async function provision<T>(owner: CodingCommand, root: string, args: string[], 
   const claim: Claim = { thread_key: owner.thread, daemon, token: randomUUID(), container_id: null };
   signal.throwIfAborted();
   const db = getDb();
-  const live = `SELECT 1 FROM coding_sessions c JOIN harness_sessions h ON h.session_id=c.opencode_session_id
+  const live = `SELECT 1 FROM coding_sessions c JOIN harness_sessions h ON h.session_id=c.session_id
     WHERE h.purpose='coding' AND h.thread=c.thread_key AND h.scope=c.channel_id
       AND c.thread_key=? AND h.session_id=? AND h.other_history_id=? AND c.status=? AND c.worktree_path=?`;
   const identity = [owner.thread, owner.sessionId, owner.candidate, owner.phase, root];

@@ -3,23 +3,20 @@ import { before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { copyFileSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { ConversationContext } from "../../src/conversation-context.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "slackode-harness-"));
 const repo = { name: "demo", dir: join(tmp, "demo"), isDefault: true };
-// Production startup copies the bot's OpenCode instructions into the checkout.
-mkdirSync(join(repo.dir, ".opencode/rules"), { recursive: true });
-copyFileSync(".opencode/rules/system.md", join(repo.dir, ".opencode/rules/system.md"));
+mkdirSync(repo.dir);
 Object.assign(process.env, {
-  BASE_CONFIG_PATH: resolve("opencode.json"),
   SESSIONS_DB_PATH: join(tmp, "sessions.db"), HARNESS_DB_PATH: join(tmp, "history.db"),
-  AGENT_RUNTIME: "harness", HARNESS_READ_ONLY: "0", PROVIDER: "openai", MODEL: "replay",
+  HARNESS_READ_ONLY: "0", PROVIDER: "openai", MODEL: "replay",
   JOBS_MODEL: "cheap-model", OPENAI_API_KEY: "fixture", LANCE_DIR: join(tmp, "vectors"),
   GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
-  HF_CACHE_DIR: join(tmp, "hf"), HARNESS_COMPACT_TOKENS: "100000", HARNESS_SCOPES: "",
+  HF_CACHE_DIR: join(tmp, "hf"), HARNESS_COMPACT_TOKENS: "100000",
 });
 delete process.env.HARNESS_COMMAND_IMAGE;
 delete process.env.HARNESS_DOCKER_CONTEXTS;
@@ -32,7 +29,7 @@ const { closeBuiltins } = await import("../../src/agents/mcp.js");
 const db = await import("../../src/sessions.js");
 const { slackThreadKey, migrateSlackThreads } = await import("../../src/db/slack-threads.js");
 const { askQuestion, askForShorterResponse } = await import("../../src/agents/client.js");
-const { newHarnessSession, needsOpenCode, bindingFor, reserveHistory, markCommitted } =
+const { newHarnessSession, bindingFor, reserveHistory, markCommitted } =
   await import("../../src/agents/runtime.js");
 const { runTurn, stopThread } = await import("../../src/surfaces/run-turn.js");
 const ctx: ConversationContext = {
@@ -92,7 +89,6 @@ before(async () => {
   assert.ok(address && typeof address === "object");
   process.env.HARNESS_OPENAI_BASE_URL = `http://127.0.0.1:${address.port}/v1`;
   assert.equal(db.getDb().name, process.env.SESSIONS_DB_PATH);
-  assert.ok(needsOpenCode() === false);
   db.upsertRepo(repo.name, "https://example.invalid/fixture", repo.dir, true);
   db.getDb().exec(`INSERT INTO memories(content,scope,scope_key,created_by) VALUES
     ('allowed-memory','repo','demo','fixture'), ('foreign-memory','repo','other','fixture')`);

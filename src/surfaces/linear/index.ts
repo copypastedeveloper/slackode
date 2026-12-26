@@ -8,17 +8,16 @@ import { createLinearServer, listen, WEBHOOK_PATH } from "./server.js";
 import type { LinearConfig } from "./config.js";
 
 export interface LinearSurfaceHandle {
-  /** Call once OpenCode is serving; webhook events received earlier wait for it. */
+  /** Call once repositories are ready; webhook events received earlier wait for it. */
   markReady(): void;
   close(): Promise<void>;
 }
 
 /**
  * Start listening for Linear agent webhooks. Called before the slow parts of
- * startup so load balancer health checks pass while OpenCode boots.
+ * startup so load balancer health checks pass while repositories initialize.
  */
 export async function startLinearSurface(config: LinearConfig): Promise<LinearSurfaceHandle> {
-  // Before the OpenCode config is written, so the scheduler-free agents get generated.
   registerSurface({ id: "linear", name: "Linear", scheduling: false });
   const client = new LinearClient(config.clientId, config.clientSecret);
 

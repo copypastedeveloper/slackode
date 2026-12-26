@@ -3,7 +3,7 @@ import test, { after, afterEach } from "node:test";
 
 process.env.SESSIONS_DB_PATH = ":memory:";
 const { closeDb, getDb } = await import("./db/index.js");
-const { createJob, getJob, setJobEnabled, updateJob, reassignJobOwner, deleteJob } = await import("./db/jobs.js");
+const { createJob, getJob, setJobEnabled, updateJob, deleteJob } = await import("./db/jobs.js");
 const { runDueJobs } = await import("./schedule-tick.js");
 assert.equal(getDb().name, ":memory:");
 afterEach(() => { getDb().exec("DELETE FROM scheduled_jobs"); });
@@ -63,7 +63,8 @@ test("a waiting tick skips changed, paused, deleted, unconfirmed and already cla
   const edited = createJob({ ...base, name: "edited" });
   const paused = createJob({ ...base, name: "paused" });
   const removed = createJob({ ...base, name: "removed" });
-  const pending = createJob({ ...base, name: "pending", ownerPending: true });
+  const pending = createJob({ ...base, name: "pending" });
+  getDb().prepare("UPDATE scheduled_jobs SET owner_pending=1 WHERE id=?").run(pending.id);
   const events: string[] = [];
   const tick = () => runDueJobs({
     async skipped() { assert.fail("No expired slots"); },
@@ -80,11 +81,9 @@ test("a waiting tick skips changed, paused, deleted, unconfirmed and already cla
   assert.deepEqual(events.sort(), ["edited second", "shared first", "slow first"]);
   assert.equal(getJob("paused")!.next_run_at, now);
   assert.equal(getJob("pending")!.next_run_at, now);
-  assert.equal(reassignJobOwner(pending.id, "owner")?.created_by, "owner");
-  assert.equal(reassignJobOwner(pending.id, "different"), undefined);
   await tick();
-  assert.equal(events.at(-1), "pending first");
-  assert.equal(events.length, 4);
+  assert.equal(getJob("pending")!.owner_pending, 1);
+  assert.equal(events.length, 3);
 });
 
 test("an edit that preserves the slot waits for a fresh tick", async () => {

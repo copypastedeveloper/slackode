@@ -18,8 +18,6 @@ assert.ok(db.memory);
 beforeEach(() => {
   db.exec("DELETE FROM harness_linear_events; DELETE FROM sessions; DELETE FROM harness_sessions");
   process.env.CONFIG_ENCRYPTION_KEY = "cf".repeat(32);
-  process.env.AGENT_RUNTIME = "harness";
-  process.env.HARNESS_SCOPES = process.env.HARNESS_QA_SCOPES = "";
 });
 
 const row = () => db.prepare("SELECT * FROM harness_linear_events ORDER BY rowid LIMIT 1").get() as
@@ -72,7 +70,6 @@ test("admission rolls back on a write failure, rejects foreign events and keeps 
   assert.equal(agent.admit(event), true);
   assert.doesNotMatch(row().payload!, /private question/);
   assert.equal(agent.admit({ ...event, promptContext: "changed" }), false);
-  process.env.AGENT_RUNTIME = "opencode";
   const restart = start(api);
   await restart.agent.idle();
   assert.deepEqual(restart.turns, ["private question"]);

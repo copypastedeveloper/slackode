@@ -36,9 +36,8 @@ export interface CodingSessionRow {
   repo_name: string;
   branch: string;
   worktree_path: string;
-  port: number;
   agent: string;
-  opencode_session_id: string | null;
+  session_id: string | null;
   pr_head: string | null;
   status: string;
   created_at: number;
@@ -70,15 +69,14 @@ export function saveCodingSession(opts: {
   repoName: string;
   branch: string;
   worktreePath: string;
-  port: number;
   agent?: string;
 }): void {
   getDb()
     .prepare(`
-      INSERT INTO coding_sessions (thread_key, user_id, channel_id, repo_name, branch, worktree_path, port, agent, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starting')
+      INSERT INTO coding_sessions (thread_key, user_id, channel_id, repo_name, branch, worktree_path, agent, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'starting')
     `)
-    .run(opts.threadKey, opts.userId, opts.channelId, opts.repoName, opts.branch, opts.worktreePath, opts.port, opts.agent ?? "code");
+    .run(opts.threadKey, opts.userId, opts.channelId, opts.repoName, opts.branch, opts.worktreePath, opts.agent ?? "code");
 }
 
 export function updateCodingSessionAgent(threadKey: string, agent: string): void {
@@ -93,9 +91,9 @@ export function updateCodingSessionStatus(threadKey: string, status: string): vo
     .run(status, threadKey);
 }
 
-export function updateCodingSessionOpencode(threadKey: string, sessionId: string): void {
+export function bindCodingSession(threadKey: string, sessionId: string): void {
   getDb()
-    .prepare("UPDATE coding_sessions SET opencode_session_id = ?, plan_block_id = NULL, pr_block_id = NULL, attached_files = '[]', last_activity_at = unixepoch() WHERE thread_key = ?")
+    .prepare("UPDATE coding_sessions SET session_id = ?, plan_block_id = NULL, pr_block_id = NULL, attached_files = '[]', last_activity_at = unixepoch() WHERE thread_key = ?")
     .run(sessionId, threadKey);
 }
 
@@ -103,7 +101,7 @@ export function updateCodingSessionOpencode(threadKey: string, sessionId: string
 export function offerCodingPlan(thread: string, channel: string, sessionId: string, agent: string, blockId: string): boolean {
   return getDb().prepare(`UPDATE coding_sessions
     SET status='awaiting_approval', plan_block_id=?, last_activity_at=unixepoch()
-    WHERE thread_key=? AND channel_id=? AND opencode_session_id=? AND agent=? AND status='planning'`)
+    WHERE thread_key=? AND channel_id=? AND session_id=? AND agent=? AND status='planning'`)
     .run(blockId, thread, channel, sessionId, agent).changes === 1;
 }
 
@@ -120,7 +118,7 @@ export function decideCodingPlan(thread: string, channel: string, blockId: strin
 /** PR and Done share one offer. Old buttons expire on a new turn or suspension. */
 export function offerCodingPR(thread: string, channel: string, sessionId: string, block: string) {
   return getDb().prepare(`UPDATE coding_sessions SET pr_block_id=?
-    WHERE thread_key=? AND channel_id=? AND opencode_session_id=? AND status='active'`)
+    WHERE thread_key=? AND channel_id=? AND session_id=? AND status='active'`)
     .run(block, thread, channel, sessionId).changes === 1;
 }
 

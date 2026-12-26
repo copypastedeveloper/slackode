@@ -1,17 +1,4 @@
 import { getDb } from "./index.js";
-import { getActiveTools } from "../active-tools.js";
-import { NO_SCHEDULER_AGENT } from "../constants.js";
-
-/**
- * Drop channel tools that didn't make it into the generated config (removed,
- * disabled, or unauthorized) — otherwise the composed agent name references a
- * variant that doesn't exist and every prompt in the channel fails.
- */
-function filterToActive(channelTools: string[]): string[] {
-  const active = getActiveTools();
-  if (!active) return channelTools; // config not generated yet — don't guess
-  return channelTools.filter((t) => active.has(t));
-}
 
 // --- Channel-to-agent mapping ---
 
@@ -115,31 +102,6 @@ export function listSurfaceTools(): { surface_id: string; tools: string }[] {
 /** A scope's own tools replace its surface's defaults; an empty list means none. */
 export function getEffectiveTools(surfaceId: string, scopeId: string): string[] | undefined {
   return getChannelTools(scopeId) ?? getSurfaceTools(surfaceId);
-}
-
-/**
- * Resolve the OpenCode agent name based on channel agent and tools.
- * If a custom agent is set, it takes priority (tools are ignored).
- * Otherwise, tools map to predefined agent variants (e.g. build-linear, build-sentry),
- * or the build-noscheduler family when the surface can't schedule.
- */
-export function resolveAgent(channelAgent?: string, channelTools?: string[], scheduling = true): string | undefined {
-  if (channelAgent) return channelAgent;
-  const base = scheduling ? "build" : NO_SCHEDULER_AGENT;
-  const sorted = filterToActive(channelTools ?? []).sort();
-  if (sorted.length === 0) return scheduling ? undefined : base;
-  return `${base}-${sorted.join("-")}`;
-}
-
-/**
- * Agent for an unattended job run: the locked-down job agent, upgraded to the
- * variant carrying the target channel's MCP tools (mirrors resolveAgent naming).
- */
-export function resolveJobAgent(channelTools?: string[]): string {
-  if (!channelTools || channelTools.length === 0) return "job";
-  const sorted = filterToActive(channelTools).sort();
-  if (sorted.length === 0) return "job";
-  return `job-${sorted.join("-")}`;
 }
 
 // ── Channel config ──

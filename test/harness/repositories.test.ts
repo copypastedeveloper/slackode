@@ -13,9 +13,9 @@ test("a read-only turn can check another enabled repo but never read excluded co
   mkdirSync(other.dir);
   writeFileSync(join(other.dir, "file.txt"), "cross-repository evidence");
   writeFileSync(join(other.dir, "opencode.json"), "private-config-data");
-  mkdirSync(join(other.dir, ".opencode/rules"), { recursive: true });
+  mkdirSync(join(other.dir, ".agents/rules"), { recursive: true });
   for (const name of ["repo-overview", "directory-map", "key-abstractions", "conventions"]) {
-    writeFileSync(join(other.dir, ".opencode/rules", name + ".md"), "other-reference-" + name);
+    writeFileSync(join(other.dir, ".agents/rules", name + ".md"), "other-reference-" + name);
   }
   db.upsertRepo(other.name, "https://example.invalid/other", other.dir, false);
   const { sessionId } = await db.getOrCreateSession("other-repo", "room");
@@ -164,19 +164,19 @@ test("profile read rules filter primary and secondary searches, direct reads and
   const primary = { name: "public", dir: join(tmp, "public"), isDefault: false };
   const secondary = { name: "reports", dir: join(tmp, "reports") };
   for (const item of [primary, secondary]) {
-    mkdirSync(join(item.dir, ".opencode/rules"), { recursive: true });
+    mkdirSync(join(item.dir, ".agents/rules"), { recursive: true });
     db.upsertRepo(item.name, "https://example.invalid/" + item.name, item.dir, false);
     writeFileSync(join(item.dir, "report-user.txt"), "matched-visible-" + item.name);
     writeFileSync(join(item.dir, "report-private.txt"), "matched-hidden-secret");
     writeFileSync(join(item.dir, "other.txt"), "matched-hidden-other");
-    writeFileSync(join(item.dir, ".opencode/rules/repo-overview.md"), "matched-hidden-rule");
+    writeFileSync(join(item.dir, ".agents/rules/repo-overview.md"), "matched-hidden-rule");
     writeFileSync(join(item.dir, "AGENTS.md"), "matched-hidden-guide");
     mkdirSync(join(item.dir, "report-files"));
     writeFileSync(join(item.dir, "report-files/CLAUDE.md"), "matched-hidden-subdirectory");
     writeFileSync(join(item.dir, "report-files/summary.txt"), "matched-allowed-summary");
     writeFileSync(join(item.dir, "report-files/AGENTS.md"), "matched-hidden-guide");
   }
-  mkdirSync(join(primary.dir, ".opencode/agents"));
+  mkdirSync(join(primary.dir, ".opencode/agents"), { recursive: true });
   writeFileSync(join(primary.dir, ".opencode/agents/reports.md"), [
     "---", "model: openai/o3-mini", "variant: low", "reasoningEffort: high", "permission:", "  read:", '    "*": deny',
     '    "report-*": allow', '    "report-files/summary.txt": allow', '    "report-private*": ask', "---", "Look for reports.",
@@ -380,7 +380,7 @@ test("context agent uses local Git evidence, writes only managed documents and a
   assert.match(JSON.stringify(requests[start + 1].messages.at(-1)), /change\.ts/);
   for (const path of CONTEXT_FILE_NAMES) assert.equal(readFileSync(join(dir, path), "utf8"), "# Documentation");
   assert.equal(existsSync(join(dir, "unauthorized.txt")), false);
-  assert.equal(readFileSync(join(dir, ".opencode/rules/.context-sha"), "utf8").trim(),
+  assert.equal(readFileSync(join(dir, ".agents/rules/.context-sha"), "utf8").trim(),
     git("rev-parse", "HEAD").toString().trim());
   const before = requests.length;
   await generateContext(dir, "demo");
@@ -540,8 +540,8 @@ test("coding skills recheck repository permission and session phase in a separat
   const thread = "coding-skills";
   const sessionId = newHarnessSession("coding", "room", thread);
   db.saveCodingSession({ threadKey: thread, userId: "U123", channelId: "room", repoName: repo.name,
-    worktreePath: root, branch: "fixture", port: 0 });
-  db.updateCodingSessionOpencode(thread, sessionId);
+    worktreePath: root, branch: "fixture" });
+  db.bindCodingSession(thread, sessionId);
   db.updateCodingSessionStatus(thread, "planning");
   const load = { tool: "load_capability", args: { id: "review" } };
   const run = (mode: "planning" | "code") => askQuestion({ sessionId, ctx, repo: { ...repo, dir: root },
@@ -572,7 +572,7 @@ test("custom Markdown rules reach the model while excluded paths and links stay 
   writeFileSync(secret, "restricted-fixture-78");
   writeFileSync(join(repo.dir, ".env"), "restricted-fixture-78");
   symlinkSync(secret, join(repo.dir, "outside"));
-  const rules = join(repo.dir, ".opencode/rules");
+  const rules = join(repo.dir, ".agents/rules");
   mkdirSync(rules, { recursive: true });
   symlinkSync(secret, join(rules, "repo-overview.md"));
   symlinkSync(secret, join(rules, "extra-link.md"));

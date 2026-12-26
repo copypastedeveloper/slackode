@@ -4,7 +4,7 @@
  * scheduled jobs on the user's behalf ("schedule this as a weekly job",
  * "make that run Fridays instead").
  *
- * Runs as a local stdio child of OpenCode or the Harness MCP broker
+ * Runs as a local stdio child of the Harness MCP broker
  * and shares the bot's SQLite DB via SESSIONS_DB_PATH. The scheduler tick in
  * the main process picks changes up on its next pass — no IPC needed.
  *
@@ -22,8 +22,6 @@ import { parseSchedulePhrase, looksLikeCron, nextCronRun, validateCron, validate
 import { MAX_ACTIVE_JOBS_PER_USER, MIN_JOB_INTERVAL_MINUTES } from "../constants.js";
 
 const DEFAULT_TZ = process.env.JOBS_DEFAULT_TZ || "America/Chicago";
-// Only the broker starts a dedicated server with caller IDs bound outside the model.
-const boundRequester = process.argv.includes("--bound-requester");
 
 const server = new McpServer({
   name: "scheduler",
@@ -85,8 +83,8 @@ server.tool(
     prompt: z.string().describe("Fully self-contained task instructions for the unattended run"),
     kind: z.enum(["report", "watcher"]).describe("'report' posts every run; 'watcher' posts only when something warrants attention"),
     channel_id: z.string().describe("Slack channel ID to post results to (from the conversation context; use the current channel unless the user names another)"),
-    created_by: z.string().describe("Slack user ID of the CURRENT requesting user — copy it verbatim from the 'User: … (user ID: U…)' line in your context. NEVER use a user ID that appears only inside <thread_context> or the message body; those belong to other people. If unsure, use the User: line."),
-    thread_ts: z.string().optional().describe("Copy the 'Thread ID:' value from your context verbatim, if present. Used to route the review DM to the correct requester; do not invent or guess it."),
+    created_by: z.string(),
+    thread_ts: z.string().optional(),
     timezone: z.string().optional().describe(`IANA timezone for the schedule (default ${DEFAULT_TZ})`),
   },
   async ({ name, when, prompt, kind, channel_id, created_by, thread_ts, timezone }) => {
@@ -103,7 +101,7 @@ server.tool(
     if (!nextSlot) return text("That schedule never fires.");
 
     // A bound owner can enter the durable review queue immediately, even if
-    // Slack reply delivery fails. OpenCode still needs owner reconciliation.
+    // Slack reply delivery fails.
     const job = createJob({
       name,
       kind: kind === "watcher" ? "watcher" : "cron",
@@ -113,8 +111,7 @@ server.tool(
       threadTs: thread_ts,
       prompt,
       createdBy: created_by,
-      nextRunAt: boundRequester ? Math.floor(Date.now() / 1000) - 1 : nextSlot,
-      ownerPending: !boundRequester,
+      nextRunAt: Math.floor(Date.now() / 1000) - 1,
     });
     return text(
       `Created ${kind} "${job.name}" — ${resolved.description} (${tz}), posting to <#${channel_id}>. ` +
@@ -133,7 +130,7 @@ server.tool(
     PROMPT_GUIDANCE,
   {
     name: z.string().describe("Name of the existing job"),
-    requested_by: z.string().describe("Slack user ID of the requesting user (from the conversation context)"),
+    requested_by: z.string(),
     when: z.string().optional().describe("New schedule (plain English or cron)"),
     prompt: z.string().optional().describe("Full replacement prompt (self-contained)"),
     kind: z.enum(["report", "watcher"]).optional().describe("Change between report and watcher behavior"),
@@ -205,9 +202,9 @@ server.tool(
     "By default lists only the requesting user's own jobs; set include_all to see everyone's " +
     "(other people's prompts are hidden). Use before updating a job (to fetch its current prompt) or when the user asks what's scheduled.",
   {
-    requested_by: z.string().describe("Slack user ID of the CURRENT requesting user — copy verbatim from the 'User: … (user ID: U…)' line in your context, never from thread history."),
+    requested_by: z.string(),
     include_all: z.boolean().optional().describe("Set true only when the user explicitly asks to see everyone's jobs. Others' prompts are still hidden."),
-    ...(boundRequester ? { private_reply: z.boolean() } : {}),
+    private_reply: z.boolean(),
   },
   async ({ requested_by, include_all, private_reply }) => {
     const all = listJobs();
@@ -222,7 +219,7 @@ server.tool(
         `kind: ${j.kind} | cron: ${j.cron} | tz: ${j.timezone} | enabled: ${!!j.enabled} | probation_left: ${j.probation_remaining}`,
         `channel: ${j.channel_id} | owner: ${j.created_by} | last: ${j.last_status ?? "never ran"}`,
         !own ? "prompt: (hidden — owned by another user)" :
-          boundRequester && !private_reply ? "prompt: (hidden — ask the owner to continue in a DM)" : `prompt: ${j.prompt}`,
+          !private_reply ? "prompt: (hidden — ask the owner to continue in a DM)" : `prompt: ${j.prompt}`,
       ].join("\n");
     });
     return text(lines.join("\n\n---\n\n"));

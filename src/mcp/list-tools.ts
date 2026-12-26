@@ -19,7 +19,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 
 /**
  * Connect to an MCP server and return the names of the tools it exposes
- * (the bare tool names, e.g. "search_knowledge" — NOT the opencode-prefixed
+ * (the bare tool names, e.g. "search_knowledge" — NOT the server-prefixed
  * "servername_search_knowledge"). Used to populate the tool-allowlist UI.
  *
  * Throws with a human-readable message on any failure so the caller can show

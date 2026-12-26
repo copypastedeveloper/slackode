@@ -1,31 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { getDb } from "../db/index.js";
 
-export type Runtime = "opencode" | "harness";
-
-/** Applies only when opening a session. A changed rollout must never move a live thread. */
-export function runtimeFor(scopeId?: string, purpose?: Purpose): Runtime {
-  const configured = process.env.AGENT_RUNTIME ?? "opencode";
-  if (configured !== "opencode" && configured !== "harness") throw new Error("Invalid AGENT_RUNTIME");
-  const includes = (list?: string) => !!scopeId && list?.split(",").some(s => s.trim() === scopeId);
-  if (includes(process.env.HARNESS_SCOPES)) return "harness";
-  if (purpose === "qa" && includes(process.env.HARNESS_QA_SCOPES)) return "harness";
-  return configured;
-}
+export const MIGRATION_NOTICE = "This thread now uses Harness. I can’t access the previous agent’s conversation history.\n\n";
 
 export function isHarness(sessionId: string): boolean {
   return sessionId.startsWith("harness_");
-}
-
-export function usesHarness(thread: string, scope: string): boolean {
-  const row = getDb().prepare("SELECT session_id FROM sessions WHERE thread_key = ?").get(thread) as
-    { session_id: string } | undefined;
-  return row ? isHarness(row.session_id) : runtimeFor(scope, "qa") === "harness";
-}
-
-export function needsOpenCode(): boolean {
-  return runtimeFor() === "opencode" ||
-    !!getDb().prepare("SELECT 1 FROM sessions WHERE session_id NOT GLOB 'harness_*' LIMIT 1").get();
 }
 
 export type Purpose = "qa" | "coding" | "job" | "enrich" | "context";

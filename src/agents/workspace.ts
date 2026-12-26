@@ -45,7 +45,7 @@ export function resolveWorkspace(opts: AskQuestionOpts, binding: Binding, mode: 
 
   function checkCodingSession() {
     const live = getCodingSession(binding.thread);
-    if (!live || live.opencode_session_id !== sessionId || live.channel_id !== binding.scope ||
+    if (!live || live.session_id !== sessionId || live.channel_id !== binding.scope ||
         live.repo_name !== repo?.name || live.worktree_path !== repo.dir ||
         live.agent !== (opts.agent ?? "code") ||
         live.status !== (mode === "code" ? SessionStatus.ACTIVE : SessionStatus.PLANNING)) {

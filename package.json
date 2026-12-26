@@ -1,7 +1,7 @@
 {
   "name": "slackode",
   "version": "1.0.0",
-  "description": "Slack bot that answers codebase questions via OpenCode",
+  "description": "Slack bot that answers codebase questions via Pydantic AI Harness",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -17,7 +17,6 @@
     "@huggingface/transformers": "^3.8.1",
     "@lancedb/lancedb": "^0.27.1",
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "@opencode-ai/sdk": "1.15.13",
     "@slack/bolt": "^4.6.0",
     "@slack/web-api": "^7.14.1",
     "better-sqlite3": "^12.6.2",

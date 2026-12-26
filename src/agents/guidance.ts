@@ -113,6 +113,7 @@ export function repoAgents(root: string) {
     const path = trustedPath(root, dir);
     if (!path || !statSync(path).isDirectory()) continue;
     for (const file of readdirSync(path, { recursive: true, encoding: "utf8" })) {
+      if (dir === ".agents" && file.startsWith("rules" + sep)) continue;
       if (!file.endsWith(".md") || file === "SKILL.md" || file.startsWith("skills" + sep)) continue;
       const name = file.slice(0, -3);
       const content = read(root, join(dir, file));
@@ -143,25 +144,18 @@ export function repoAgents(root: string) {
   return [...agents.values()];
 }
 
-// The entrypoint and worktree initializer copy OpenCode's Q&A prompt into
-// .opencode/rules. Harness supplies its own role for each phase. Keep any
-// repository-authored system.md, even when it has the same filename.
-const openCodePrompt = new URL("../../.opencode/rules/system.md", import.meta.url);
-const bundledPrompt = existsSync(openCodePrompt) ? readFileSync(openCodePrompt, "utf8") : undefined;
-
 function repositoryRules(root: string): string[] {
-  const dir = trustedPath(root, ".opencode/rules");
+  const dir = trustedPath(root, ".agents/rules");
   if (!dir || !statSync(dir).isDirectory()) return [];
-  // Match the base config's .opencode/rules/*.md, preserving the generated
-  // references first and bounding the extra context supplied by the repo.
+  // Keep generated references first and bound extra repository instructions.
   const managed = ["repo-overview.md", "directory-map.md", "key-abstractions.md", "conventions.md"];
-  const docs = managed.map(file => read(root, join(".opencode/rules", file))).filter(Boolean);
+  const docs = managed.map(file => read(root, join(".agents/rules", file))).filter(Boolean);
   let remaining = 128 * 1024;
   for (const file of readdirSync(dir).sort()) {
     if (managed.includes(file) || file.startsWith(".") || !file.endsWith(".md") ||
         exclusions.some(pattern => matchesGlob(file, pattern))) continue;
-    const content = read(root, join(".opencode/rules", file));
-    if (!content || (file === "system.md" && content === bundledPrompt)) continue;
+    const content = read(root, join(".agents/rules", file));
+    if (!content) continue;
     remaining -= Buffer.byteLength(content);
     if (remaining < 0) break;
     docs.push(content);
@@ -186,7 +180,7 @@ function guidance(repo: RepoInfo, agent: RepoAgent | undefined, includeReference
       tools.length ? "For cross-repository questions, use " + tools.join(", ") + "." : "",
       "Pass the exact repository name in repo and a relative file path. Format cross-repository citations as repo:path.",
       "The following repositories are available read-only.",
-      ...others.map(r => [`## ${r.name}`, preview && read(r.dir, ".opencode/rules/repo-overview.md")].filter(Boolean).join("\n")),
+      ...others.map(r => [`## ${r.name}`, preview && read(r.dir, ".agents/rules/repo-overview.md")].filter(Boolean).join("\n")),
     ].join("\n") : "",
   ].filter(Boolean).join("\n");
 }

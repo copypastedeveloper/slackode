@@ -1,8 +1,5 @@
 import bolt from "@slack/bolt";
 const { App } = bolt;
-import { initOpencode } from "./opencode.js";
-import { abortSessionServerSide } from "./agents/client.js";
-import { needsOpenCode, runtimeFor } from "./agents/runtime.js";
 import { closeBuiltins } from "./agents/mcp.js";
 import { stopHarness } from "./agents/harness.js";
 import { recoverCodingCommands } from "./agents/coding-sandbox.js";
@@ -11,17 +8,12 @@ import { startSlackReplyRecovery } from "./surfaces/slack-delivery.js";
 import { matchesSlackControl, slackIdentity } from "./db/slack-threads.js";
 import { getRun, stopRun } from "./run-registry.js";
 import { closeDb, seedToolsFromFile, bootstrapAdmins } from "./sessions.js";
-import { writeOpencodeConfig } from "./opencode-config.js";
-import { setRepoDir, startServer, stopServer } from "./opencode-server.js";
 import { initRepos, generateContextForAllRepos } from "./repo-manager.js";
 import {
   startSessionReaper, destroyAllCodingSessions, cleanupOrphanedSessions,
 } from "./coding-session.js";
 import { startPeriodicTokenRefresh, stopPeriodicTokenRefresh } from "./mcp/oauth-refresh.js";
 import { startPeriodicGDocsSync, stopPeriodicGDocsSync } from "./gdocs-sync.js";
-import {
-  restoreOpencodeDb, startPeriodicOpencodeDbSnapshot, stopPeriodicOpencodeDbSnapshot, finalSnapshotOpencodeDb,
-} from "./opencode-db-sync.js";
 import { startScheduler, stopScheduler } from "./scheduler.js";
 import { JOB_ACCESS_ERROR, reviewJobRun } from "./job-runner.js";
 import { handleMention } from "./handlers/mention.js";
@@ -36,8 +28,6 @@ import { startLinearSurface, type LinearSurfaceHandle } from "./surfaces/linear/
 
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN;
-const OPENCODE_URL = process.env.OPENCODE_URL ?? "http://127.0.0.1:4096";
-const REPO_DIR = process.env.REPO_DIR ?? "/app/repo";
 const TOOLS_SEED_PATH = process.env.TOOLS_SEED_PATH ?? "/app/tools.json";
 const CONTEXT_GEN_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
@@ -89,14 +79,13 @@ app.action(Action.RUN_STOP, async ({ action, ack, body, client, context }) => {
   const channel = (body as { channel?: { id: string } }).channel?.id;
   const messageTs = (body as { message?: { ts: string } }).message?.ts;
   if (!matchesSlackControl(runKey, channel, await slackIdentity(client, context.teamId, context.botUserId))) return;
-  const run = stopRun(runKey, abortSessionServerSide);
+  const run = stopRun(runKey);
   if (!run) {
     if (channel && messageTs) {
       await client.chat.update({ channel, ts: messageTs, text: "_That run already finished._", blocks: [] }).catch(() => {});
     }
     return;
   }
-  await run.serverAbort;
   if (channel && messageTs) {
     await client.chat.update({ channel, ts: messageTs, text: "_Stopping..._", blocks: [] }).catch(() => {});
   }
@@ -215,7 +204,6 @@ async function runContextGeneration(): Promise<void> {
 }
 
 let linearSurface: LinearSurfaceHandle | null = null;
-let servingOpenCode = false;
 let reaperInterval: NodeJS.Timeout | undefined;
 let contextTimer: NodeJS.Timeout | undefined;
 let historySnapshots: Awaited<ReturnType<typeof startHistorySnapshots>>;
@@ -224,17 +212,16 @@ let stopReplyRecovery: ReturnType<typeof startSlackReplyRecovery> | undefined;
 // Start the app
 async function start(): Promise<void> {
   historySnapshots = await startHistorySnapshots();
-  // 0. Linear webhook listener (optional). Started first so load balancer
-  //    health checks pass while OpenCode boots; events wait until it's ready.
+  // Accept health checks while repositories initialize.
   const linearConfig = readLinearConfig();
   if (linearConfig) {
     linearSurface = await startLinearSurface(linearConfig);
   }
 
-  // 1a. Seed tools from tools.json on first boot (getDb() is called lazily inside)
+  // Seed tools from tools.json on first boot (getDb() is called lazily inside)
   seedToolsFromFile(TOOLS_SEED_PATH);
 
-  // 1b. Bootstrap admin users from env
+  // Bootstrap admin users from env
   const adminUsersEnv = process.env.ADMIN_USERS;
   if (adminUsersEnv) {
     const adminIds = adminUsersEnv.split(",").map(s => s.trim()).filter(Boolean);
@@ -242,45 +229,34 @@ async function start(): Promise<void> {
     console.log(`[permissions] Bootstrapped ${adminIds.length} admin(s) from ADMIN_USERS`);
   }
 
-  // Legacy mappings always keep their original provider and snapshot path.
-  if (needsOpenCode()) {
-    setRepoDir(REPO_DIR);
-    await writeOpencodeConfig(REPO_DIR);
-    restoreOpencodeDb();
-    await startServer();
-    initOpencode(OPENCODE_URL);
-    servingOpenCode = true;
-    startPeriodicOpencodeDbSnapshot();
-  }
-
-  // 3b. Start periodic OAuth token refresh
+  // Start periodic OAuth token refresh
   startPeriodicTokenRefresh();
 
-  // 3c. Start periodic Google Docs sync (if service account configured)
+  // Start periodic Google Docs sync (if service account configured)
   if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
     startPeriodicGDocsSync();
   }
 
-  // 5. Initialize repo manager (seeds default repo from env if needed)
+  // Initialize repo manager (seeds default repo from env if needed)
   await initRepos();
 
-  // 6. Clean up any orphaned coding sessions from a prior crash
+  // Clean up any orphaned coding sessions from a prior crash
   await recoverCodingCommands();
   cleanupOrphanedSessions();
 
-  // 6b. OpenCode and repos are up: let queued Linear events through
+  // Let queued Linear events through once repositories are ready.
   linearSurface?.markReady();
 
   // Capture interrupted deliveries before accepting new Slack turns.
   stopReplyRecovery = startSlackReplyRecovery(app.client);
-  // 7. Start Slack bot
+  // Start Slack bot
   await app.start();
-  console.log(`Slack bot is running (default runtime: ${runtimeFor()}, OpenCode: ${servingOpenCode})`);
+  console.log("Slack bot is running on Harness");
 
-  // 8. Start coding session idle reaper (every 5 min)
+  // Start coding session idle reaper (every 5 min)
   reaperInterval = startSessionReaper();
 
-  // 9. Start the scheduled-jobs tick (needs app.client for posting)
+  // Start the scheduled-jobs tick (needs app.client for posting)
   startScheduler(app.client);
 
   // Generate context files after a delay so startup Q&A isn't rate-limited
@@ -310,12 +286,7 @@ async function shutdown(signal: string): Promise<void> {
   try { stopScheduler(); } catch (e) { console.warn("[shutdown] stopScheduler:", e); }
   try { stopPeriodicTokenRefresh(); } catch (e) { console.warn("[shutdown] stopPeriodicTokenRefresh:", e); }
   try { stopPeriodicGDocsSync(); } catch (e) { console.warn("[shutdown] stopPeriodicGDocsSync:", e); }
-  try { stopPeriodicOpencodeDbSnapshot(); } catch (e) { console.warn("[shutdown] stopPeriodicOpencodeDbSnapshot:", e); }
   try { await destroyAllCodingSessions(); } catch (e) { console.warn("[shutdown] destroyAllCodingSessions:", e); }
-  if (servingOpenCode) {
-    try { await stopServer(); } catch (e) { console.warn("[shutdown] stopServer:", e); }
-    try { await finalSnapshotOpencodeDb(); } catch (e) { console.warn("[shutdown] finalSnapshotOpencodeDb:", e); }
-  }
   try { await historySnapshots?.stop(); } catch (e) { console.error("[shutdown] Harness snapshot failed", e); }
   await drainingReplies;
   try { closeDb(); } catch (e) { console.warn("[shutdown] closeDb:", e); }

@@ -258,8 +258,7 @@ export function getTurnUsage(opts: TurnFilter) {
     cacheReadTokens: number; cacheWriteTokens: number; costUsd: number;
   };
 
-  // Use the recorded session, since the current rollout can differ from the
-  // one that handled the turn. Both clients can return zero for unknown cost.
+  // Historical spend stays attributed to the engine that handled each turn.
   const outcomeRows = db.prepare(`
     SELECT ${runtimeSql} AS runtime,
            outcome, COUNT(*) AS n, ${pricingSql},

@@ -29,6 +29,10 @@ export function getDb(): Database.Database {
         created_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
+    db.exec(`CREATE TABLE IF NOT EXISTS archived_sessions (
+      thread_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+      compacted INTEGER NOT NULL, attached_files TEXT NOT NULL, replacement_id TEXT UNIQUE NOT NULL
+    )`);
     // Runtime binding and acknowledgement state only. Transcripts live in the conversation store.
     db.exec(`CREATE TABLE IF NOT EXISTS harness_sessions (
       session_id TEXT PRIMARY KEY,
@@ -269,14 +273,27 @@ export function getDb(): Database.Database {
         repo_name TEXT NOT NULL,
         branch TEXT NOT NULL,
         worktree_path TEXT NOT NULL,
-        port INTEGER NOT NULL,
         agent TEXT NOT NULL DEFAULT 'code',
-        opencode_session_id TEXT,
+        session_id TEXT,
         status TEXT NOT NULL DEFAULT 'starting',
         created_at INTEGER NOT NULL DEFAULT (unixepoch()),
         last_activity_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
+    // A previous per-thread server could leave uncommitted files on disk.
+    // Archive those reservations instead of handing them to the Harness reaper.
+    db.transaction(() => {
+      const columns = db.pragma("table_info(coding_sessions)") as { name: string }[];
+      if (columns.some(c => c.name === "opencode_session_id")) {
+        db.exec("ALTER TABLE coding_sessions RENAME COLUMN opencode_session_id TO session_id");
+      }
+      if (columns.some(c => c.name === "port")) {
+        db.exec(`CREATE TABLE archived_coding_sessions AS
+          SELECT * FROM coding_sessions WHERE port <> 0;
+          DELETE FROM coding_sessions WHERE port <> 0;
+          ALTER TABLE coding_sessions DROP COLUMN port;`);
+      }
+    }).immediate();
     // Survives session teardown. Reusing the same thread must not bypass a
     // command whose container may still be running on the original daemon.
     db.exec(`CREATE TABLE IF NOT EXISTS harness_coding_commands (

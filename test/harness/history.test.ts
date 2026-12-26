@@ -25,6 +25,16 @@ test("stale turns cannot publish over a replacement or reuse their old reservati
   assert.equal(bindingFor(id).revision, "newest");
 });
 
+test("a legacy thread gets a fresh history and a single notice on its first answer", async () => {
+  db.saveSession("earlier", "ses_original", "room");
+  const { sessionId } = await db.getOrCreateSession("earlier", "room");
+  const ask = (question: string) => askQuestion({ sessionId, ctx, repo, question });
+  steps.push("First reply", "Second reply");
+  assert.match((await ask("Start")).text, /now uses Harness[\s\S]*First reply/);
+  assert.equal((await ask("Continue")).text, "Second reply");
+  assert.match(JSON.stringify(requests.at(-1)!.messages), /First reply/);
+});
+
 test("a pre-upgrade Harness record keyed by session ID keeps its messages after migration", async () => {
   const thread = "legacy-record";
   const { sessionId } = await db.getOrCreateSession(thread, "room");

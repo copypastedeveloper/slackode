@@ -114,11 +114,11 @@ function save(draft: Draft) {
 
 export function beginCodingDraft(thread: string, identity: SlackIdentity) {
   const row = getCodingSession(thread);
-  check(identity.teamId && identity.botUserId && row?.opencode_session_id && isHarness(row.opencode_session_id));
+  check(identity.teamId && identity.botUserId && row?.session_id && isHarness(row.session_id));
   const repo = getRepo(row.repo_name);
   check(repo?.enabled);
   verifyOrigin(repo.dir, repo.url);
-  save({ ...identity, session: row.opencode_session_id, thread, user: row.user_id, channel: row.channel_id,
+  save({ ...identity, session: row.session_id, thread, user: row.user_id, channel: row.channel_id,
     repo: row.repo_name, url: repo.url, branch: row.branch, agent: row.agent,
     revision: null, history: null, approved: false, ...snapshot(row.worktree_path, repo.dir, row.branch) });
 }
@@ -126,15 +126,15 @@ export function beginCodingDraft(thread: string, identity: SlackIdentity) {
 function load(row: CodingSessionRow) {
   checkDraftKey();
   const record = getDb().prepare(`SELECT payload, iv, tag FROM harness_coding_drafts
-    WHERE thread_key=? AND session_id=?`).get(row.thread_key, row.opencode_session_id) as
+    WHERE thread_key=? AND session_id=?`).get(row.thread_key, row.session_id) as
     { payload: string; iv: string; tag: string } | undefined;
   check(record?.iv && record.tag);
   const draft: Draft = JSON.parse(decrypt(record.payload, record.iv, record.tag));
   const repo = getRepo(row.repo_name);
   check(repo?.enabled && repo.url === draft.url && draft.repo === row.repo_name && draft.branch === row.branch);
   verifyOrigin(repo.dir, repo.url);
-  check(draft.session === row.opencode_session_id && draft.user === row.user_id &&
-    draft.channel === row.channel_id && draft.thread === row.thread_key && row.port === 0);
+  check(draft.session === row.session_id && draft.user === row.user_id &&
+    draft.channel === row.channel_id && draft.thread === row.thread_key);
   const binding = bindingFor(draft.session);
   check(binding.purpose === "coding" && binding.scope === draft.channel && binding.thread === draft.thread &&
     (binding.revision ?? null) === draft.revision && (binding.history_id ?? null) === draft.history &&
@@ -158,8 +158,8 @@ export function recordCodingCommit(row: CodingSessionRow, head: string) {
   }
   getDb().transaction(() => {
     const updated = getDb().prepare(`UPDATE coding_sessions SET pr_head=?, pr_block_id=NULL,
-      last_activity_at=unixepoch() WHERE thread_key=? AND branch=? AND opencode_session_id IS ? AND status='active'`)
-      .run(head, row.thread_key, row.branch, row.opencode_session_id);
+      last_activity_at=unixepoch() WHERE thread_key=? AND branch=? AND session_id IS ? AND status='active'`)
+      .run(head, row.thread_key, row.branch, row.session_id);
     check(updated.changes === 1);
     if (next) save(next);
   })();
@@ -170,7 +170,7 @@ export function recordCodingCommit(row: CodingSessionRow, head: string) {
 export function prepareCodingDraft(thread: string, session: string, history: string, revision: string) {
   if (!hasCodingDraft(thread)) return;
   const row = getCodingSession(thread);
-  check(row && row.opencode_session_id === session && row.status !== SessionStatus.SUSPENDED);
+  check(row && row.session_id === session && row.status !== SessionStatus.SUSPENDED);
   const { draft, repo } = load(row);
   const next = { ...draft, ...snapshot(row.worktree_path, repo.dir, row.branch), history, revision,
     agent: row.agent, approved: row.status === SessionStatus.ACTIVE };
@@ -255,7 +255,7 @@ export function restoreCodingDraft(owner: DraftOwner, initialize: (root: string,
     getDb().transaction(() => {
       requireIdleCodingCommand(owner.thread);
       const activated = getDb().prepare(`UPDATE coding_sessions SET worktree_path=?, branch=?,
-        status=?, last_activity_at=unixepoch() WHERE thread_key=? AND status='suspended' AND opencode_session_id=?`)
+        status=?, last_activity_at=unixepoch() WHERE thread_key=? AND status='suspended' AND session_id=?`)
         .run(root, branch, draft.approved ? SessionStatus.ACTIVE : SessionStatus.PLANNING, owner.thread, draft.session);
       check(activated.changes === 1);
       if (!existing) save({ ...draft, branch });

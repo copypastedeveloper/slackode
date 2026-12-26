@@ -15,7 +15,7 @@ const surfaces = new Map<string, SurfaceInfo>([
   ["slack", { id: "slack", name: "Slack", scheduling: true }],
 ]);
 
-/** Call at startup, before the OpenCode config is written. */
+/** Register before accepting events. */
 export function registerSurface(info: SurfaceInfo): void {
   surfaces.set(info.id, info);
 }
@@ -29,5 +29,5 @@ export function listSurfaces(): SurfaceInfo[] {
 }
 
 export function surfaceCanSchedule(id: string): boolean {
-  return surfaces.get(id)?.scheduling ?? true;
+  return surfaces.get(id)?.scheduling ?? false;
 }

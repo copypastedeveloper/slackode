@@ -69,20 +69,3 @@ export function workerEnv(): NodeJS.ProcessEnv {
   env.AWS_DEFAULT_REGION ??= env.AWS_REGION;
   return env;
 }
-
-/** The pinned OpenCode catalog predates Opus 5.5 and 5.6. Keep operator overrides intact. */
-export function opusModels(id: string) {
-  if (!/^(us|global)\.anthropic\.claude-opus-5-[56]$/.test(id)) return {};
-  const us = id.startsWith("us.");
-  return {
-    [id]: {
-      id, name: `Claude Opus 5.${id.at(-1)}`, family: "claude-opus",
-      attachment: true, reasoning: true, temperature: false, tool_call: true,
-      modalities: { input: ["text", "image", "pdf"], output: ["text"] },
-      limit: { context: 1_000_000, output: 128_000 },
-      // USD per million tokens, five-minute writes. The US profile includes the geographic premium.
-      cost: us ? { input: 4.4, output: 22, cache_read: 0.22, cache_write: 5.5 } :
-        { input: 4, output: 20, cache_read: 0.20, cache_write: 5 },
-    },
-  };
-}

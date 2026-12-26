@@ -10,7 +10,7 @@ import { postQuestionPlaceholder } from "../surfaces/slack-delivery.js";
 import { slackIdentity, slackThreadKey, UnresolvedSlackThread } from "../db/slack-threads.js";
 import { triggerKeys } from "../agents/dispatch.js";
 import { claimAgentEvent } from "../db/agent-events.js";
-import { runTurn, turnRestarting } from "../surfaces/run-turn.js";
+import { runTurn } from "../surfaces/run-turn.js";
 import { handleConfigCommand } from "./config-commands.js";
 import { handleToolCommand, advanceToolAdd } from "./tool-commands.js";
 import { handleRepoCommand } from "./repo-commands.js";
@@ -408,12 +408,6 @@ export async function handleQuestion(opts: HandleQuestionOpts): Promise<void> {
   const surface = new SlackSurface({ client, channel, threadTs, placeholderTs, userId: slackCtx.userId,
     finishQuestion: opts.finishQuestion,
     ...await slackIdentity(client, opts.teamId, opts.botUserId) });
-
-  // Skip the Slack lookups below when the turn can't start anyway.
-  if (turnRestarting(surface.threadKey, channel)) {
-    await surface.restarting();
-    return;
-  }
 
   // Resolve any Slack thread links in the question text
   let linkedThreadContext: string | undefined;

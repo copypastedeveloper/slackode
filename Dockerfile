@@ -23,14 +23,6 @@ RUN apt-get update && apt-get install -y curl git ripgrep python3 python3-pip py
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
        > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update && apt-get install -y gh && rm -rf /var/lib/apt/lists/*
-# Pin opencode-ai to a version whose server streams SSE correctly to the Node SDK.
-# IMPORTANT: keep this in lockstep with @opencode-ai/sdk in package.json.
-# 1.14.23–1.14.51 shipped a server-proxy that closes the SSE stream after the first
-# event under Node's undici fetch (curl is unaffected), causing 100% empty answers.
-# Fixed by 1.15.x. Bump deliberately: test with `OPENCODE_PIN=<ver> npm run dev:local`
-# before changing this.
-RUN npm install -g opencode-ai@1.15.13
-
 # Optional command snapshots use a dedicated daemon or a pool of Docker contexts.
 COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
 
@@ -46,18 +38,14 @@ COPY --from=build /app/node_modules ./node_modules
 # layer and make only the checkout parent and data directories writable.
 RUN chown appuser:appuser /app
 USER appuser
-RUN mkdir -p /app/repo /app/repos /app/knowledge /app/opencode-data /home/appuser/.local/share/opencode
-
-# opencode's SQLite DB runs on local disk; EFS holds periodic snapshots (src/opencode-db-sync.ts)
-ENV OPENCODE_DB_LOCAL=/app/opencode-data/opencode.db
+RUN mkdir -p /app/repo /app/repos /app/knowledge /home/appuser/.local/share/slackode
 
 # Pre-download the embedding model so there's no first-use latency
-ENV HF_CACHE_DIR=/home/appuser/.local/share/opencode/huggingface
+ENV HF_CACHE_DIR=/home/appuser/.local/share/slackode/huggingface
 RUN node --input-type=module -e "import{pipeline,env}from'@huggingface/transformers';env.cacheDir=process.env.HF_CACHE_DIR;await pipeline('feature-extraction','Xenova/all-MiniLM-L6-v2');console.log('Model cached')"
 
-COPY package.json opencode.json tools.json ./
+COPY package.json tools.json ./
 COPY --chmod=755 entrypoint.sh ./
-COPY .opencode/ .opencode/
 COPY harness/*.py ./harness/
 COPY --from=build /app/dist ./dist
 CMD ["./entrypoint.sh"]

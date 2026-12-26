@@ -207,7 +207,7 @@ function handleRun(name: string, client: WebClient, userId: string): string {
   if (!job) return unknownJob(name);
   const denied = requireOwnerOrDev(job, userId);
   if (denied) return denied;
-  if (job.owner_pending) return "Wait for job ownership to be confirmed before starting a run.";
+  if (job.owner_pending) return "This older job has no verified owner. Have the owner recreate it before running it.";
   // Fire and forget — the runner reports its own outcome (post or failure DM).
   runJob(job, client, { manual: true }).catch((err) =>
     console.error(`[jobs] manual run of ${job.name} failed:`, err),

@@ -1,7 +1,7 @@
 // ── In-memory registry of in-flight Q&A runs ──
 //
 // Lets the "still working — keep going?" Slack buttons reach into a running
-// handleQuestion: Stop aborts the run (client + server side), Keep waiting
+// handleQuestion: Stop aborts the run, Keep waiting
 // extends its deadline. Entries live only for the duration of the turn and
 // only in this process — a restart drops them, which is fine because the runs
 // they point at die with the process too.
@@ -19,8 +19,6 @@ export interface ActiveRun {
   stopRequested: boolean;
   /** How many times "keep waiting" was clicked (capped to avoid unbounded runs). */
   extensions: number;
-  /** Stop's server-side abort; the runner waits for it before the turn ends. */
-  serverAbort?: Promise<void>;
 }
 
 const runs = new Map<string, ActiveRun>();
@@ -37,17 +35,16 @@ export function removeRun(key: string): void {
   runs.delete(key);
 }
 
-/** Stop a run client and server side. A second call is a no-op. */
-export function requestStop(run: ActiveRun, abortServerSide: (sessionId: string) => Promise<void>): void {
+/** Stop a run. A second call is a no-op. */
+export function requestStop(run: ActiveRun): void {
   if (run.stopRequested) return;
   run.stopRequested = true;
   run.controller.abort();
-  run.serverAbort = abortServerSide(run.sessionId).catch(() => {});
 }
 
 /** Stop the run under `key`. Returns it, or undefined if it already finished. */
-export function stopRun(key: string, abortServerSide: (sessionId: string) => Promise<void>): ActiveRun | undefined {
+export function stopRun(key: string): ActiveRun | undefined {
   const run = runs.get(key);
-  if (run) requestStop(run, abortServerSide);
+  if (run) requestStop(run);
   return run;
 }

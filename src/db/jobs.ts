@@ -26,7 +26,7 @@ export interface JobRow {
   next_run_at: number | null;
   last_run_at: number | null;
   last_status: string | null;
-  /** 1 while a conversationally-created job awaits owner correction by the handler. */
+  /** Legacy jobs with unverified owners remain ineligible for execution. */
   owner_pending: number;
   /** Changes on edits and review decisions, never on routine schedule advances. */
   revision: number;
@@ -60,35 +60,22 @@ export interface CreateJobOpts {
   prompt: string;
   createdBy: string;
   nextRunAt: number;
-  /** Mark the recorded owner as provisional (model-supplied) pending handler correction. */
-  ownerPending?: boolean;
 }
 
 export function createJob(opts: CreateJobOpts): JobRow {
   const id = randomUUID();
   getDb()
     .prepare(`
-      INSERT INTO scheduled_jobs (id, name, kind, cron, timezone, run_at, channel_id, thread_ts, prompt, created_by, next_run_at, probation_remaining, owner_pending)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO scheduled_jobs (id, name, kind, cron, timezone, run_at, channel_id, thread_ts, prompt, created_by, next_run_at, probation_remaining)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       id, opts.name, opts.kind, opts.cron ?? null,
       opts.timezone ?? "America/Chicago", opts.runAt ?? null,
       opts.channelId, opts.threadTs ?? null, opts.prompt, opts.createdBy, opts.nextRunAt,
-      PROBATION_RUNS, opts.ownerPending ? 1 : 0,
+      PROBATION_RUNS,
     );
   return getJob(opts.name)!;
-}
-
-/**
- * Correct a provisionally-owned job to its real owner and clear the pending flag.
- * Used by the handler once the authoritative requesting user is known.
- */
-export function reassignJobOwner(id: string, userId: string): JobRow | undefined {
-  return getDb().prepare(`
-    UPDATE scheduled_jobs SET created_by = ?, owner_pending = 0, revision = revision + 1, updated_at = unixepoch()
-    WHERE id = ? AND owner_pending = 1 RETURNING *
-  `).get(userId, id) as JobRow | undefined;
 }
 
 export function getJob(name: string): JobRow | undefined {

@@ -1,14 +1,12 @@
 import { mkdirSync, rmSync, existsSync, realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import type { WebClient } from "@slack/web-api";
-import { getEffectiveTools, resolveJobAgent } from "./sessions.js";
-import { createSession } from "./opencode.js";
-import { askQuestion, abortSessionServerSide } from "./agents/client.js";
+import { askQuestion } from "./agents/client.js";
 import { formatResponse } from "./utils/formatting.js";
 import { isConversationMember } from "./utils/slack-context.js";
 import { forDelivery } from "./surfaces/slack-delivery.js";
 import { Action } from "./constants.js";
-import { runtimeFor, newHarnessSession } from "./agents/runtime.js";
+import { newHarnessSession } from "./agents/runtime.js";
 import { resolveRepoForChannel } from "./repo-manager.js";
 import {
   type JobRow,
@@ -55,38 +53,23 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
     if (!await stillAuthorized()) return { status: "skipped" };
     mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
 
-    // No directory override: sessions against a fresh non-git dir hang opencode
-    // (observed on 1.15.13). The session runs from the repo checkout like all
-    // others; the prompt directs file output to the scratch dir, which the job
-    // agent's external_directory permission covers.
-    const harness = runtimeFor(job.channel_id) === "harness";
-    const sessionId = harness
-      ? newHarnessSession("job", job.channel_id, runId)
-      : await createSession(`job: ${job.name}`);
+    const sessionId = newHarnessSession("job", job.channel_id, runId);
     const prevSnapshot = getLastSnapshot(job.id);
 
     const question = buildRunPrompt(job, scratchDir, prevSnapshot);
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => {
-      controller.abort();
-      // The client-side abort only abandons our SSE stream — without a
-      // server-side abort the agent keeps running on the shared server
-      // (observed in prod: a hung watcher left a live session per run).
-      void abortSessionServerSide(sessionId);
-    }, JOB_TIMEOUT_MS);
+    const timeout = setTimeout(() => controller.abort(), JOB_TIMEOUT_MS);
     let text: string;
     try {
       // Jobs inherit the MCP tool access of the Slack channel they post to.
-      const agent = resolveJobAgent(getEffectiveTools("slack", job.channel_id));
       const result = await askQuestion({
         sessionId,
         mode: "job",
         question,
         isNewSession: true,
-        agent,
-        ...(harness ? { repo: resolveRepoForChannel(job.channel_id), scratchDir,
-          budget: { deadlineAt: Date.now() + JOB_TIMEOUT_MS } } : {}),
+        repo: resolveRepoForChannel(job.channel_id), scratchDir,
+        budget: { deadlineAt: Date.now() + JOB_TIMEOUT_MS },
         abortSignal: controller.signal,
         analytics: {
           userId: `job::${job.name}`,
@@ -164,7 +147,7 @@ export async function runJob(job: JobRow, client: WebClient, opts: { manual?: bo
     const uploadFileIds: string[] = [];
     let uploadFailures = 0;
     for (const filePath of uploads) {
-      if (harness && existsSync(filePath) &&
+      if (existsSync(filePath) &&
           (!realpathSync(filePath).startsWith(realpathSync(scratchDir) + sep) || !statSync(filePath).isFile())) {
         uploadFailures++;
         continue;

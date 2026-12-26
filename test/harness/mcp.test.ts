@@ -7,7 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import bolt from "@slack/bolt";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   tmp, repo, db, ctx, names, steps, requests, closeIdleWorkers, askQuestion, newHarnessSession,
@@ -30,15 +30,8 @@ test("the last removed MCP registration stays removed across startup", () => {
   assert.deepEqual(db.getAllTools(), []);
 });
 
-test("both engines wait for a required local MCP key while keyless services still start", async t => {
+test("registered services wait for a required local MCP key while keyless services still start", async t => {
   const { openMcp } = await import("../../src/mcp/list-tools.js");
-  const { writeOpencodeConfig } = await import("../../src/opencode-config.js");
-  const configDir = join(tmp, "local-config");
-  mkdirSync(configDir);
-  const config = async () => {
-    await writeOpencodeConfig(configDir);
-    return JSON.parse(readFileSync(join(configDir, "opencode.json"), "utf8")).mcp;
-  };
   const marker = join(tmp, "local-launched");
   const service = (name: string, requiresKey: boolean) => db.upsertTool({
     name, description: "Directory", instruction: "Search", mcpType: "local",
@@ -53,13 +46,9 @@ test("both engines wait for a required local MCP key while keyless services stil
   service("keyed", true);
   service("keyless", false);
   t.after(() => { db.removeTool("keyed"); db.removeTool("keyless"); });
-  const initial = await config();
-  assert.equal(initial.keyed, undefined);
-  assert.ok(initial.keyless.enabled);
   await assert.rejects(openMcp(db.getToolFromDb("keyed")!), /requires an API key/);
   assert.equal(existsSync(marker), false);
   db.setToolKey("keyed", "directory-key");
-  assert.deepEqual((await config()).keyed.environment, { FIXTURE_DIRECTORY_KEY: "directory-key" });
   for (const name of ["keyless", "keyed"]) {
     const connection = await openMcp(db.getToolFromDb(name)!);
     try {
@@ -325,13 +314,6 @@ test("remote MCP honors discovery, filters and rotated credentials across turns"
   assert.equal(calls.length - beforeMedia, 1);
   reply = "text";
   const { retryConfigureModal, saveConfigureSubmission } = await import("../../src/handlers/tool-configure.js");
-  const { writeOpencodeConfig } = await import("../../src/opencode-config.js");
-  const configDir = join(tmp, "generated-config");
-  mkdirSync(configDir);
-  const config = async () => {
-    await writeOpencodeConfig(configDir);
-    return JSON.parse(readFileSync(join(configDir, "opencode.json"), "utf8"));
-  };
   const modal = async () => {
     type Modal = { private_metadata: string; blocks: Array<{
       element?: { initial_options?: Array<{ value: string }> };
@@ -352,7 +334,6 @@ test("remote MCP honors discovery, filters and rotated credentials across turns"
   assert.deepEqual(checklist.checked, ["find_issue"]);
   assert.equal(checklist.save(["find_issue"]), null);
   assert.equal(db.getToolFromDb("tracker")?.allowed_tools, "find_*");
-  assert.equal((await config()).agent["build-tracker"].tools["tracker_find_*"], true);
   // A custom agent cannot call a method hidden by the server's allowlist.
   const agentDir = join(repo.dir, ".opencode/agents");
   mkdirSync(agentDir, { recursive: true });
@@ -366,12 +347,10 @@ test("remote MCP honors discovery, filters and rotated credentials across turns"
   assert.ok(!names(requests.at(-1)!).some(name => name.startsWith("scheduler_")));
   assert.deepEqual(checklist.save([])?.selected, []);
   assert.deepEqual((await modal()).checked, []);
-  assert.equal((await config()).mcp.tracker, undefined);
   steps.push("No methods");
   await askQuestion({ sessionId, ctx, repo, question: "Check", tools: ["tracker"] });
   assert.ok(!names(requests.at(-1)!).some(n => n.startsWith("tracker_")));
   (await modal()).save(["find_issue"]);
-  assert.equal((await config()).agent["build-tracker"].tools.tracker_find_issue, true);
   db.setToolEnabled("tracker", false);
   steps.push("Disabled");
   await askQuestion({ sessionId, ctx, repo, question: "Check", tools: ["tracker"] });
@@ -725,8 +704,8 @@ test("ticket enrichment and planning use read methods before approval, even for 
   const thread = "plan-mcp";
   const sessionId = newHarnessSession("coding", "room", thread);
   db.saveCodingSession({ threadKey: thread, userId: "U123", channelId: "room", repoName: repo.name,
-    worktreePath: repo.dir, branch: "fixture", port: 0 });
-  db.updateCodingSessionOpencode(thread, sessionId);
+    worktreePath: repo.dir, branch: "fixture" });
+  db.bindCodingSession(thread, sessionId);
   db.updateCodingSessionStatus(thread, "planning");
   t.after(() => { db.deleteCodingSession(thread); });
   const call = (method: string) => ({ tool: "reviewed_" + method, args: {} });
@@ -772,8 +751,8 @@ test("coding MCP calls recheck phase and profile before dispatching changes", as
   const allow = () => writeFileSync(file, "---\npermission:\n  reviewed_Edit: allow\n---\nReview tickets.");
   allow();
   db.saveCodingSession({ threadKey: thread, userId: "U123", channelId: "room", repoName: repo.name,
-    worktreePath: directory, agent: "reviewer", branch: "fixture", port: 0 });
-  db.updateCodingSessionOpencode(thread, sessionId);
+    worktreePath: directory, agent: "reviewer", branch: "fixture" });
+  db.bindCodingSession(thread, sessionId);
   db.updateCodingSessionStatus(thread, "active");
   t.after(() => { db.deleteCodingSession(thread); });
   const edit = { tool: "reviewed_Edit", args: {} };
@@ -808,8 +787,8 @@ test("a final-step tool request cannot edit a ticket or file, repeat inference o
   writeFileSync(join(profiles, "bounded.md"), "---\nmaxSteps: 1\n---\nCheck the draft.");
   const sessionId = newHarnessSession("coding", "room", thread);
   db.saveCodingSession({ threadKey: thread, userId: "U123", channelId: "room", repoName: repo.name,
-    worktreePath: dir, agent: "bounded", branch: "fixture", port: 0 });
-  db.updateCodingSessionOpencode(thread, sessionId);
+    worktreePath: dir, agent: "bounded", branch: "fixture" });
+  db.bindCodingSession(thread, sessionId);
   db.updateCodingSessionStatus(thread, "active");
   t.after(() => { db.deleteCodingSession(thread); });
   const run = () => askQuestion({ sessionId, ctx, repo: { ...repo, dir }, question: "Check", mode: "code",

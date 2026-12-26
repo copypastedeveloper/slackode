@@ -1,10 +1,8 @@
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import type { ConvertedFile } from "../attachments.js";
 import type { RepoInfo } from "../context-prefix.js";
 import type { ConversationContext } from "../conversation-context.js";
-import { abortOpenCode, askOpenCode, createSession } from "../opencode.js";
-import { abortHarness, askHarness } from "./harness.js";
-import { isHarness, newHarnessSession, runtimeFor } from "./runtime.js";
+import { askHarness as askQuestion } from "./harness.js";
+import { newHarnessSession } from "./runtime.js";
 
 export type Mode = "qa" | "planning" | "code" | "shorten" | "job" | "context" | "enrich" | "description";
 
@@ -18,12 +16,6 @@ export interface AskResult {
   failed?: boolean;
   /** True when the turn hit its time cap and `text` is a best-effort answer assembled from partial research. */
   capped?: boolean;
-  /**
-   * True when the session never started the turn (zero step-starts) — the
-   * session is likely wedged; the caller should retire its thread mapping so
-   * the next question gets a fresh session.
-   */
-  deadSession?: boolean;
 }
 
 export interface AskQuestionOpts {
@@ -40,10 +32,8 @@ export interface AskQuestionOpts {
   tools?: string[];
   files?: ConvertedFile[];
   repo?: RepoInfo;
-  customClient?: OpencodeClient;
-  customBaseUrl?: string;
   abortSignal?: AbortSignal;
-  /** Mutable turn deadline (see StreamAnswerOpts.budget). Defaults to 10 minutes. */
+  /** Mutable turn deadline. Defaults to 10 minutes. */
   budget?: { deadlineAt: number };
   /**
    * When the turn hits its deadline mid-work, ask the agent to answer with what
@@ -60,15 +50,7 @@ export interface AskQuestionOpts {
   };
 }
 
-/** Route by the session that owns the history, even after a rollout changes. */
-export function askQuestion(opts: AskQuestionOpts): Promise<AskResult> {
-  return isHarness(opts.sessionId) ? askHarness(opts) : askOpenCode(opts);
-}
-
-export async function abortSessionServerSide(sessionId: string): Promise<void> {
-  if (isHarness(sessionId)) abortHarness(sessionId);
-  else await abortOpenCode(sessionId);
-}
+export { askQuestion };
 
 /**
  * Shorten a Q&A answer once. Slack can still deliver the original as plain
@@ -109,9 +91,7 @@ export async function enrichContextForCoding(
   const ENRICH_TIMEOUT_MS = 30_000;
 
   const enrichment = (async () => {
-    const sessionId = runtimeFor(channel) === "harness"
-      ? newHarnessSession("enrich", channel, origin?.threadKey ?? "enrichment")
-      : await createSession("context-enrichment");
+    const sessionId = newHarnessSession("enrich", channel, origin?.threadKey ?? "enrichment");
     const result = await askQuestion({
       sessionId,
       question:

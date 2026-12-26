@@ -1,6 +1,0 @@
-{
-  "dependencies": {
-    "@opencode-ai/plugin": "1.14.19",
-    "better-sqlite3": "^11.0.0"
-  }
-}

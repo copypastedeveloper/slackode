@@ -233,20 +233,8 @@ test("a delayed Slack upgrade retries verification without adopting a new turn's
   assert.equal(count(), 0);
 });
 
-test("a migrated OpenCode session keeps its files and compaction and resumes with one lookup", async t => {
-  const { initOpencode } = await import("../opencode.js");
+test("a verified legacy thread archives its files and compaction separately from the new session", async () => {
   const { rememberFiles, attachedFiles } = await import("../db/session-files.js");
-  const paths: string[] = [];
-  const http = createServer((req, res) => {
-    paths.push(req.method + " " + req.url);
-    res.writeHead(200, { "content-type": "application/json" }).end('{"id":"ses_old"}');
-  });
-  http.listen(0, "127.0.0.1");
-  await once(http, "listening");
-  t.after(() => { http.closeAllConnections(); http.close(); });
-  const address = http.address();
-  assert.ok(address && typeof address === "object");
-  initOpencode("http://127.0.0.1:" + address.port);
   const threadTs = "1722220000.101010";
   const key = slackThreadKey({ ...destination, threadTs });
   db.saveSession(threadTs, "ses_old", destination.channel);
@@ -259,9 +247,14 @@ test("a migrated OpenCode session keeps its files and compaction and resumes wit
   assert.equal(db.isSessionCompacted(key), true);
   assert.deepEqual([...attachedFiles("qa", key, "ses_old")], ["F1"]);
   await assert.rejects(db.getOrCreateSession(key, "C2"), /scope mismatch/);
-  assert.deepEqual(paths, []);
-  assert.deepEqual(await db.getOrCreateSession(key, destination.channel), { sessionId: "ses_old", isNew: false });
-  assert.deepEqual(paths, ["GET /session/ses_old"]);
+  const first = await db.getOrCreateSession(key, destination.channel);
+  assert.match(first.sessionId, /^harness_/);
+  assert.equal(first.isNew, true);
+  assert.equal(db.isSessionCompacted(key), false);
+  assert.deepEqual([...attachedFiles("qa", key, first.sessionId)], []);
+  assert.deepEqual(await db.getOrCreateSession(key, destination.channel), first);
+  assert.deepEqual(sql.prepare("SELECT session_id, compacted, attached_files FROM archived_sessions WHERE thread_key=?").get(key),
+    { session_id: "ses_old", compacted: 1, attached_files: '["F1"]' });
 });
 
 test("a pending update is protected at rest and retried only for its own installation and original placeholder", async () => {
