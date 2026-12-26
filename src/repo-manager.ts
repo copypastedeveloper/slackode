@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import {
-  getEnabledRepos, getDefaultRepo, getRepo, upsertRepo,
-  setDefaultRepo as dbSetDefaultRepo, getChannelRepo,
+  getDb, getEnabledRepos, getDefaultRepo, getRepo, upsertRepo,
+  getChannelRepo,
   type RepoRow,
 } from "./sessions.js";
 import { generateContext } from "./context-gen.js";
-import { writeSkillManifest } from "./skill-manifest.js";
+import { cleanRepoConfig, removeLegacySkillIndex, restoreMissingSkills } from "./repo-config.js";
+import { syncMode } from "./worktrees.js";
 import type { RepoInfo } from "./context-prefix.js";
 
 /** Base directory for dynamically added repos. */
@@ -43,7 +44,7 @@ function cloneRepo(url: string, dir: string): void {
     env: process.env,
     timeout: 5 * 60 * 1000,
   });
-  cleanRepoAgents(dir);
+  cleanRepoConfig(dir, "shared");
   console.log(`[repo-manager] Clone complete: ${dir}`);
 }
 
@@ -54,13 +55,8 @@ function cloneRepo(url: string, dir: string): void {
  */
 function pullRepo(dir: string): void {
   try {
-    // Check for active worktrees (beyond the main working tree)
-    const worktreeList = execFileSync("git", ["worktree", "list", "--porcelain"], {
-      cwd: dir, encoding: "utf-8", timeout: 5_000,
-    }).trim();
-    const worktreeCount = worktreeList.split("\n").filter((l) => l.startsWith("worktree ")).length;
-    if (worktreeCount > 1) {
-      console.log(`[repo-manager] ${dir} has ${worktreeCount - 1} active worktree(s) — fetching only.`);
+    if (syncMode(dir, getDb()) === "fetch") {
+      console.log(`[repo-manager] ${dir} has active or unverified worktrees, fetching only.`);
       execFileSync("git", ["fetch", "origin"], {
         cwd: dir,
         encoding: "utf-8",
@@ -76,45 +72,9 @@ function pullRepo(dir: string): void {
       env: process.env,
       timeout: 2 * 60 * 1000,
     });
-    cleanRepoAgents(dir);
+    cleanRepoConfig(dir, "shared");
   } catch (err) {
     console.warn(`[repo-manager] Pull failed for ${dir}:`, err);
-  }
-}
-
-/**
- * Remove repo-supplied files that could override slackode's tool/agent/permission config.
- *
- * PRESERVED (skills are inert markdown, surfaced via writeSkillManifest):
- * - .claude/skills/, .opencode/skill/, .opencode/skills/
- * - .claude/CLAUDE.md (project instructions)
- *
- * REMOVED (can override config or inject hooks):
- * - .opencode/agents, .opencode/agent (would override agent variants)
- * - .opencode/plugin[s] (executable; default repo keeps its own slackode plugin)
- * - .opencode/opencode.json / .opencode/.opencode (config override)
- * - .claude/agents, .claude/commands, .claude/hooks, .claude/settings*.json
- * - .agents (legacy)
- */
-function cleanRepoAgents(dir: string): void {
-  const isDefault = dir === DEFAULT_REPO_DIR;
-  const dirsToRemove = [
-    ".opencode/agents", ".opencode/agent",
-    ...(isDefault ? [] : [".opencode/plugin", ".opencode/plugins"]),
-    ".claude/agents", ".claude/commands", ".claude/hooks",
-    ".agents",
-  ];
-  const filesToRemove = [
-    ".opencode/opencode.json", ".opencode/.opencode",
-    ".claude/settings.json", ".claude/settings.local.json",
-  ];
-  for (const d of dirsToRemove) {
-    const full = path.join(dir, d);
-    if (existsSync(full)) rmSync(full, { recursive: true, force: true });
-  }
-  for (const f of filesToRemove) {
-    const full = path.join(dir, f);
-    if (existsSync(full)) rmSync(full, { force: true });
   }
 }
 
@@ -122,7 +82,8 @@ function cleanRepoAgents(dir: string): void {
  * Ensure the .opencode/rules/ directory exists and copy base rule files
  * into the repo (same as entrypoint.sh does for the default repo).
  */
-function ensureRulesDir(dir: string, allowSkills: boolean): void {
+function ensureRulesDir(dir: string): void {
+  removeLegacySkillIndex(dir);
   const rulesDir = path.join(dir, ".opencode/rules");
   mkdirSync(rulesDir, { recursive: true });
 
@@ -139,12 +100,6 @@ function ensureRulesDir(dir: string, allowSkills: boolean): void {
         // Non-fatal — base rules may not exist in dev environments
       }
     }
-  }
-
-  try {
-    writeSkillManifest(dir, { allowSkills });
-  } catch (err) {
-    console.warn(`[repo-manager] Skill manifest generation failed for ${dir}:`, err);
   }
 }
 
@@ -198,8 +153,14 @@ export async function initRepos(): Promise<void> {
         console.error(`[repo-manager] Failed to clone ${repo.name}:`, err);
         continue;
       }
+    } else if (path.dirname(path.resolve(repo.dir)) === path.resolve(REPOS_BASE_DIR)) {
+      try {
+        restoreMissingSkills(repo.dir);
+      } catch {
+        console.warn(`[repo-manager] Could not restore previously removed skills for ${repo.name}`);
+      }
     }
-    ensureRulesDir(repo.dir, repo.allow_skills === 1);
+    ensureRulesDir(repo.dir);
   }
 }
 
@@ -220,9 +181,7 @@ export async function addRepo(name: string, url: string): Promise<void> {
   const isDefault = getEnabledRepos().length === 0;
   upsertRepo(name, url, dir, isDefault);
 
-  // Default new repos to allow_skills=1 (DB default), so post-upsert lookup is fine.
-  const repo = getRepo(name);
-  ensureRulesDir(dir, repo?.allow_skills === 1);
+  ensureRulesDir(dir);
 
   // Generate context for the new repo (non-blocking)
   generateContext(dir, name).catch((err) => {
@@ -237,11 +196,6 @@ export function pullAllRepos(): void {
   for (const repo of getEnabledRepos()) {
     if (existsSync(path.join(repo.dir, ".git"))) {
       pullRepo(repo.dir);
-      try {
-        writeSkillManifest(repo.dir, { allowSkills: repo.allow_skills === 1 });
-      } catch (err) {
-        console.warn(`[repo-manager] Skill manifest refresh failed for ${repo.name}:`, err);
-      }
     }
   }
 }
@@ -257,6 +211,11 @@ export async function generateContextForAllRepos(): Promise<void> {
       console.error(`[context-gen] ${repo.name} failed:`, err);
     }
   }
+}
+
+/** A coding session can select a different primary repository than its channel. */
+export function otherRepositories(primary: string, enabled = getEnabledRepos()) {
+  return enabled.filter(r => r.name !== primary).map(({ name, dir }) => ({ name, dir }));
 }
 
 /**
@@ -283,9 +242,7 @@ export function resolveRepoForChannel(channelId: string): RepoInfo | undefined {
     targetRepo = getDefaultRepo() ?? allRepos[0];
   }
 
-  const otherRepos = allRepos
-    .filter((r) => r.name !== targetRepo.name)
-    .map((r) => ({ name: r.name, dir: r.dir }));
+  const otherRepos = otherRepositories(targetRepo.name, allRepos);
 
   return {
     name: targetRepo.name,

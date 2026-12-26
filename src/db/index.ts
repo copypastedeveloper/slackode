@@ -231,6 +231,17 @@ export function getDb(): Database.Database {
         last_activity_at INTEGER NOT NULL DEFAULT (unixepoch())
       )
     `);
+    // Survives session teardown. Reusing the same thread must not bypass a
+    // command whose container may still be running on the original daemon.
+    db.exec(`CREATE TABLE IF NOT EXISTS harness_coding_commands (
+      thread_key TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      candidate TEXT NOT NULL,
+      token TEXT NOT NULL UNIQUE,
+      daemon TEXT NOT NULL,
+      container_id TEXT,
+      started_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`);
     db.transaction(() => {
       for (const table of ["sessions", "coding_sessions"]) {
         if (!db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'attached_files'").get(table)) {

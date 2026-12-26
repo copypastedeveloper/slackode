@@ -1,11 +1,10 @@
 import type { WebClient } from "@slack/web-api";
 import { existsSync, rmSync } from "node:fs";
 import {
-  getRepo, getAllRepos, getDefaultRepo, removeRepo as dbRemoveRepo,
+  getRepo, getAllRepos, removeRepo as dbRemoveRepo,
   setDefaultRepo as dbSetDefaultRepo, setRepoAllowSkills,
 } from "../sessions.js";
 import { addRepo, pullAllRepos, nameFromUrl } from "../repo-manager.js";
-import { writeSkillManifest } from "../skill-manifest.js";
 import { unwrapSlackLink } from "../utils/formatting.js";
 
 /**
@@ -117,12 +116,7 @@ export async function handleRepoCommand(
     const repo = getRepo(name);
     if (!repo) return `Repo \`${name}\` not found.`;
     setRepoAllowSkills(name, allow);
-    try {
-      writeSkillManifest(repo.dir, { allowSkills: allow });
-    } catch (err) {
-      console.warn(`[repo-commands] Skill manifest refresh failed for ${name}:`, err);
-    }
-    return `Skills for \`${name}\` are now \`${allow ? "on" : "off"}\`. Active sessions will pick this up after their next restart.`;
+    return `Skills for \`${name}\` are now \`${allow ? "on" : "off"}\`. Harness checks this setting on every turn.`;
   }
 
   // ── repo sync ──
@@ -142,7 +136,7 @@ export async function handleRepoCommand(
     "\u2022 `repo add <name> <url>` \u2014 clone and register a new repo",
     "\u2022 `repo remove <name>` \u2014 unregister a repo",
     "\u2022 `repo set-default <name>` \u2014 set the default repo",
-    "\u2022 `repo allow-skills <name> on|off` \u2014 toggle whether the repo's `.claude/skills/` and `.opencode/skill[s]/` are surfaced to the agent",
+    "\u2022 `repo allow-skills <name> on|off` \u2014 toggle repository skill discovery",
     "\u2022 `repo sync` \u2014 pull latest for all repos",
   ].join("\n");
 }
