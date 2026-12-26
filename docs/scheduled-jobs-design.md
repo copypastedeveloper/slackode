@@ -80,7 +80,7 @@ boring: schedules, pointers, run history, snapshots.
 New tables in `src/db/jobs.ts`, following the existing pattern
 (`CREATE TABLE IF NOT EXISTS` + try/catch `ALTER` migrations, `src/db/index.ts`).
 DB lives on the persistent volume (`SESSIONS_DB_PATH` →
-`/home/appuser/.local/share/opencode/sessions.db`), so jobs survive container
+`/home/appuser/.local/share/slackode/sessions.db`), so jobs survive container
 destroy.
 
 ```sql
@@ -152,30 +152,9 @@ Per tick:
 
 ### Executor (`src/job-runner.ts`)
 
-A job run is **an unattended agent session in the job's repo at the pinned ref**.
-Reuses the coding-session machinery (`src/coding-session.ts:114-270`), not the
-shared Q&A server — that gives per-run isolation (own opencode server on the
-4100–4200 port range, own worktree) instead of contending on the single Q&A
-server (`src/opencode-server.ts`, port 4096).
+The [job runner](../src/job-runner.ts) creates a fresh Harness session for each run. It resolves the destination channel's repository and tools, creates a scratch directory and sets a wall-clock deadline. The default deadline is 15 minutes. Each run records usage under `job::<name>` and checks authorization again before posting. Scheduled jobs never enter the interactive coding-session reaper.
 
-Differences from a coding session:
-
-- **Worktree at a SHA.** Today worktrees are created from `origin/{default}`
-  (`src/coding-session.ts:189`). Add a ref parameter:
-  `git worktree add <dir> <job.ref>`. Prompt-only jobs skip the worktree and use
-  a scratch dir.
-- **Agent = `job`** (§5), passed per-prompt via the existing `agent` field on
-  `session.promptAsync` (`src/opencode.ts:245`) — already per-message selectable.
-- **Session key**: synthetic `job::<job_id>::<run_id>` (thread-ts formats
-  assumed elsewhere; keep job keys namespaced and out of the `sessions` table's
-  thread semantics).
-- **Reaper exclusion**: the idle reaper kills sessions idle ≥ 30 min
-  (`src/coding-session.ts:604-616`). Job sessions must be excluded (filter on the
-  `job::` prefix) and instead governed by a **hard wall-clock timeout**
-  (default 15 min) enforced by the runner via abort — there is no cancel API on
-  `promptAsync`, so the runner owns the timeout.
-- **Analytics**: record turns with synthetic identity `userId = "job::<name>"`
-  so cost/token accounting (`src/db/turns.ts`) covers unattended runs.
+Pinned recipes and their worktrees are proposed extensions.
 
 ### The run contract
 
@@ -227,41 +206,7 @@ On error/timeout: mark the run, **DM the owner** with the error and a
 
 ## 5. The `job` agent profile
 
-Add to the generated opencode config (`src/opencode-config.ts`), alongside
-build/context/code/enrich:
-
-```jsonc
-"job": {
-  "description": "Unattended scheduled-job runner. Executes committed recipes; cannot modify code.",
-  "tools": {
-    "bash": true, "read": true, "grep": true, "glob": true, "list": true,
-    "write": false, "edit": false, "patch": false,
-    "skill": false, "webfetch": false, "websearch": false, "question": false
-  },
-  "permission": {
-    "edit": "deny",
-    "bash": { "*": "allow" },
-    "task": { "*": "deny" },
-    "external_directory": { "/app/repos/*": "allow", "/tmp/*": "allow" }
-  }
-}
-```
-
-This is the trust boundary in one place: **the unattended agent cannot author or
-modify code** — it executes what's committed at the pinned ref and writes only
-to tmpfs. Authoring happens in interactive sessions (build/code agents) with a
-human in the thread. `question: false` matters: an unattended session must never
-block on interactive input.
-
-Honest caveat: `write: false` disables the write *tool*, but `bash: allow`
-means scripts can still write files. The profile's real guarantee is "can't
-modify the checkout" — enforced by the pinned worktree (drift is discarded with
-the worktree) and `external_directory` scoping — with `$SCRATCH_DIR` (§4) as
-the sanctioned write target.
-
-(Deliberate echo of the existing config philosophy: webfetch/websearch stay off;
-bash stays open — it's a grounding choice, not a security boundary, and the
-recipe's scripts do their own HTTP.)
+The broker limits jobs to authorized read methods. The worker gets a private scratch directory for outputs. The runner checks upload paths and removes the directory at the end of the run. The job prompt asks for a complete result without interactive clarification. See [scheduled job reviews](harness.md#scheduled-job-reviews) for ownership and delivery checks.
 
 ---
 
@@ -386,7 +331,7 @@ exclusion) · direct posting via `app.client` · `schedule list/show/pause/run/d
 
 **Phase 2 — repo-pinned jobs + flagship migration**
 SHA-pinned worktrees · run contract (recipe + snapshot + uploads blocks) ·
-`uploadFile` util · `job` agent in `opencode-config.ts` · migrate the AI report
+`uploadFile` util · migrate the AI report
 (§10). *Milestone: the Friday report posts from slackode; laptop launchd job retired.*
 
 **Phase 3 — trust ramp + oneshot follow-ups**
@@ -432,18 +377,8 @@ Migration (Phase 2):
   restarts. Fine now; a `locked_by/locked_at` column is the future multi-replica
   hook. Also set `busy_timeout` on the DB connection — WAL helps reads, not
   write contention.
-- **Reaper**: exclude `job::` sessions (`src/coding-session.ts:604-616`) or they
-  die mid-run at 30 min idle; runner enforces its own wall-clock timeout instead.
-- **No cancel API** on `promptAsync` — the runner's abort/timeout wrapper is the
-  only kill switch; `schedule pause` prevents *future* runs only.
-- **Entrypoint repo-sync loop** (entrypoint.sh:172-212) pulls repos hourly —
-  irrelevant to pinned-SHA worktrees (they don't move), but recipe updates
-  require an explicit `ref` re-pin, by design.
-- **tools.json / opencode config restarts**: tool-config changes restart the
-  shared Q&A server (`src/index.ts:315-316`); job runs use their own servers so
-  they're insulated, but avoid config churn mid-run anyway.
-- **Session bloat**: job runs create opencode sessions; clean them with the run
-  record (delete session on run completion) rather than accreting.
+- The runner owns cancellation and timeout. An edit, pause or deletion during inference invalidates the result before publication.
+- Each run resolves its tools from the current configuration.
 - **Read-only rootfs**: all script output must target `/tmp` (2G tmpfs, exec) —
   bake into the run contract.
 - **Image deps**: python3/uv/curl/gh already present; `croner` is the only new

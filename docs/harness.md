@@ -1,10 +1,10 @@
 # Running Pydantic AI Harness
 
-Slackode defaults to OpenCode. To try Harness, enroll a test channel and start a new thread. Use **one bot instance per installation and state directory**. Each active turn leases a Python worker. Different threads can run concurrently on that instance.
+Use **one bot instance per installation and state directory**. Each active turn leases a Python worker. Different threads can run concurrently on that instance.
 
 ## Local setup
 
-Use Node 22, Git, ripgrep and uv. The [container](../Dockerfile) installs both engines. For local development run these from the repository root.
+Use Node 22, Git, ripgrep and uv. The [container](../Dockerfile) includes the Python worker and its dependencies. For local development run these from the repository root.
 
 ```sh
 npm ci
@@ -21,22 +21,21 @@ docker build -f harness/commands.Dockerfile -t slackode-commands:local harness
 HARNESS_TEST_COMMANDS=1 npm run test:harness
 ```
 
-## Enrollment and rollback
+## Upgrading an existing installation
 
-Use the [existing provider configuration](../.env.example). Replace the example channel ID with a test destination. Starting the bot connects to real services.
+1. Drain active turns and finish or save coding work. Stop the old instance. Back up the application database, Harness history, checkouts and any older conversation volumes together. Keep the encryption key.
+2. Reuse the same installation and databases. Compose keeps the `opencode-data` volume name and mounts it at `/home/appuser/.local/share/slackode`. For custom deployments, check `SESSIONS_DB_PATH` and `HARNESS_DB_PATH` before starting. Remove any runtime selection and channel enrollment settings.
+3. Move custom rules to `.agents/rules/`. Harness can still read Markdown profiles and skills in older repository layouts. It does not run their plugins.
+4. Start one instance. Verify a known Harness follow-up and check the first reply in an older thread before reopening traffic.
 
-```dotenv
-AGENT_RUNTIME=opencode
-HARNESS_QA_SCOPES=C0123456
-HARNESS_READ_ONLY=1
-```
+Existing Harness threads retain their conversation and revision checks. On the first request in a verified OpenCode thread, the bot archives the old mapping, attachment IDs and compaction state, then starts a fresh Harness conversation. The first answer explains the change. The bot does not import transcripts or modify the old conversation database. Ambiguous mappings require review.
 
-- `HARNESS_QA_SCOPES` selects new Q&A threads in comma-separated Slack channel or DM IDs. The literal `linear` enables the [Linear agent](../README.md#linear-agent-optional) for new sessions.
-- `HARNESS_SCOPES` also opts in coding and scheduled jobs. `AGENT_RUNTIME=harness` selects the engine globally, including repository context generation.
+Startup archives coding reservations that used a separate server and leaves their worktrees on disk for inspection. The coding table changes during this upgrade. **To roll back, stop the bot and restore the matching pre-upgrade backups with the previous image.** Keep a separate copy of any work completed since the upgrade.
+
+## Tool access
+
 - `HARNESS_READ_ONLY=1` disables memory writes and scheduler tools and hides optional MCP services. To allow specific Q&A reads, set `HARNESS_QA_READ_TOOLS=linear:ListTeams,sentry:whoami`. Setting this list also makes Q&A read-only. Names are case-sensitive. This setting leaves application commands, job delivery and approved coding edits under their own controls.
 - For methods without read-only annotations, review each method before adding it to `HARNESS_PLANNING_READ_TOOLS` (for example `linear:ListTeams`) or `HARNESS_JOB_READ_TOOLS` (for example `linear_ListTeams`). Repository, profile and channel permissions still apply.
-
-To roll back, drain active work, clear both scope lists, set `AGENT_RUNTIME=opencode` and restart. **Keep both engines and their databases.** Existing threads stay on their original engine. The [client](../src/agents/client.ts) routes replies and cancellations by session ID. A missing transcript never triggers silent migration to the other engine.
 
 ## Storage and recovery
 
@@ -46,7 +45,6 @@ Back up both application and conversation data consistently before upgrading. Ke
 | --- | --- |
 | Session mappings, roles, tool grants, schedules, pending replies, receipts, coding checkpoints and analytics | `SESSIONS_DB_PATH` |
 | Harness conversations, attachments and tool results | `HARNESS_DB_PATH`, defaulting to `harness.db` beside the application database |
-| Existing OpenCode conversations | `opencode.db` and its [snapshot service](../src/opencode-db-sync.ts) |
 
 Keep the Harness SQLite file on a writable local volume. For ephemeral hosts, `HARNESS_SNAPSHOT_DIR` enables a [backup](../src/agents/history.ts) every 15 minutes when changed and on clean shutdown. Use a separate persistent directory per installation. An abrupt loss can leave a snapshot behind the acknowledged revision. Preserve both databases and restore matching history before retrying.
 
@@ -67,8 +65,6 @@ The following checks used Socket Mode and synthetic data in a test workspace. Mo
 - **Scheduling.** Two scheduler passes for one due time produced a single private review draft with the expected file. Deleting the schedule closed the draft. `stats --cost` reported just the planning, edit and scheduled turns for that test.
 - **Audience checks.** A separate read-only check using the bot's credentials confirmed the test user in both the bot DM and the test channel. A synthetic non-member failed the channel check. Tests for removal during inference, review retries and moving watchers used simulated Slack responses.
 - **Attachments.** The bot downloaded the PDF sent in a private DM. Opus replied once with just the original filename and the code inside the document. Harness recorded the file ID for follow-ups. The scheduled text file also downloaded with the expected contents.
-
-The migration check used a separate OpenCode 1.15.13 database and a synthetic message saved with inference disabled. After a server restart, the [Slack migration](../src/db/slack-threads.ts) verified the installation, moved the legacy mapping once and preserved the OpenCode session ID and message. A new thread selected Harness and kept its session ID after switching the default back to OpenCode.
 
 ### Linear webhook and reply recovery
 
@@ -132,15 +128,15 @@ The [profile reader](../src/agents/guidance.ts) applies tool and path permission
 
 Set `HARNESS_PROFILE_MODELS=inherit` to run repository agents on the bot's configured model. For example, a Bedrock installation can use profiles written for Copilot. This keeps the agent's instructions, tool restrictions and step budget but ignores its model, sampling and effort overrides. Job model settings still apply independently. To honor profile model choices instead, leave the variable unset for same-provider models or list exact comma-separated `provider/model` destinations for cross-provider overrides.
 
-Harness sets the current role and approval phase on each turn. It skips the exact copy of the bot's OpenCode Q&A prompt in `.opencode/rules/system.md`. Custom rules, including a different `system.md`, still apply when the profile permits reading them.
+Harness sets the current role and approval phase on each turn. Generated references and custom repository instructions live in `.agents/rules/`. The profile must allow reading these files.
 
 ### Container startup and repository refresh
 
-Compose keeps the root filesystem read-only. On first boot Git clones into the empty `repo-cache` mount. If a nonempty directory has no Git metadata, inspect and preserve its contents before retrying. The `opencode-local` volume holds the working OpenCode database. Keep it alongside `opencode-data` when switching runtimes.
+Compose keeps the root filesystem read-only. On first boot Git clones into the empty `repo-cache` mount. If a nonempty directory has no Git metadata, inspect and preserve its contents before retrying.
 
-The bot skips the OpenCode server when Harness is the default and no legacy session needs it. Startup reconciles worktrees against the application database. If the checkout has lost its Git metadata but `.worktrees` survives, preserve it and repair the checkout before restarting. Repository refresh can advance the main checkout when all linked worktrees are verified suspended drafts. Active or unrecognized worktrees limit refresh to a fetch.
+Startup reconciles worktrees against the application database. If the checkout has lost its Git metadata but `.worktrees` survives, preserve it and repair the checkout before restarting. Repository refresh can advance the main checkout when all linked worktrees are verified suspended drafts. Active or unrecognized worktrees limit refresh to a fetch.
 
-An isolated Compose check started the packaged image three times with the same volumes. The first boot cloned a synthetic repository and read a file with Harness. Switching the default to OpenCode picked up a new Git commit and saved an OpenCode message with inference disabled. Switching back kept that message readable and resumed the Harness thread with its original file result. The check used a local model fixture and simulated Slack startup with external networking disabled.
+An isolated Compose test booted the image twice with a synthetic repository, simulated Slack and a local model. After the restart, the bot pulled a new commit, reused the previous tool result in a Harness follow-up and archived a synthetic legacy mapping. Both runs completed with external networking disabled.
 
 ### Coding draft recovery
 

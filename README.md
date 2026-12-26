@@ -4,13 +4,13 @@
 
 A Slack bot that answers questions about your codebase, writes code, and accumulates institutional knowledge. Point it at a Git repository and interact via @mentions or DMs.
 
-[OpenCode](https://opencode.ai) is the default runtime. You can [run Pydantic AI Harness](docs/harness.md) for selected channels, Linear or all new sessions. Existing threads keep their conversation history and runtime.
+[Pydantic AI Harness](docs/harness.md) runs Q&A, coding, scheduled jobs and repository indexing. If you're upgrading an existing installation, [back up the databases first](docs/harness.md#upgrading-an-existing-installation).
 
 ## How it works
 
 1. **Clones your repo(s)** into the container and keeps them updated hourly
 2. **Generates context files** on startup by analyzing repo structure, key abstractions, and conventions
-3. **Answers questions** via Slack — mention the bot in a channel or DM it directly. Both runtimes search the repository and read source files to answer questions
+3. **Answers questions** via Slack — mention the bot in a channel or DM it directly. Harness searches the repository and reads source files to answer questions
 4. **Writes code** — start a coding session with `code <description>` and the bot works in an isolated git worktree, then creates a PR when done
 5. **Learns over time** — the bot has a memory system that stores conventions, decisions, and corrections. It saves important things proactively and recalls them via semantic search
 6. **Connects to external services** — plug in MCP tools (Linear, Sentry, etc.) and the bot can look up tickets, errors, and more alongside the codebase
@@ -52,23 +52,7 @@ The manifest includes [`files:write`](https://docs.slack.dev/reference/methods/f
 
 ### 2. Configure your LLM provider
 
-Slackode defaults to GitHub Copilot but supports [many providers](#providers). To use a different provider, set `PROVIDER` and `MODEL` in your `.env` and skip the Copilot steps below.
-
-**GitHub Copilot (default):**
-
-Standard GitHub PATs (`ghp_`, `github_pat_`) do **not** work for Copilot auth — you need an OAuth token from the device flow.
-
-1. Install and run OpenCode locally:
-   ```bash
-   npm install -g opencode-ai
-   opencode auth login
-   ```
-2. Complete the device flow in your browser
-3. Copy the token from the auth file:
-   ```bash
-   cat ~/.local/share/opencode/auth.json
-   ```
-4. The `access` field value (starts with `gho_`) is your `COPILOT_TOKEN`
+Choose a [provider](#providers) and set `PROVIDER`, `MODEL` and its credentials in `.env`. The default is GitHub Copilot. Supply a Copilot OAuth token as `COPILOT_TOKEN`. The Git access token used to clone the repository is separate.
 
 ### 3. Create a Git PAT
 
@@ -110,7 +94,7 @@ COPILOT_TOKEN=gho_...
 docker compose up --build -d
 ```
 
-First startup takes a few minutes to clone the repo. The bot starts OpenCode when it is the default or when an existing conversation still needs it. A [Harness installation](docs/harness.md#container-startup-and-repository-refresh) with no legacy threads skips the server. Context generation starts five minutes after the bot is ready. Follow startup in the logs with this command.
+The first startup clones the repository. Context generation starts five minutes after the bot is ready. Follow startup in the logs with this command.
 
 ```bash
 docker compose logs -f
@@ -239,11 +223,9 @@ Manage company-wide knowledge directly from Slack. Entries are stored in SQLite,
 
 ### Repository guidance, rules and skills
 
-Both engines can use context checked into the repository.
-
 - **`AGENTS.md`**, **`CLAUDE.md`**, **`CONTEXT.md`** — the first matching guide in the root applies to the checkout. Nested guides provide more specific context when the agent reads files in those directories. Harness treats the files as repository data and [limits automatic discovery](docs/harness.md#repository-guides).
-- **`.opencode/rules/*.md`** — OpenCode loads system instructions and Harness loads repository references. Use these files for repo-specific conventions.
-- **`.claude/skills/<name>/SKILL.md`**, **`.opencode/skill/`** and **`.opencode/skills/`** — agents discover skill descriptions and load the relevant instructions on demand. Harness also checks `.agents/skills/` and applies [profile restrictions](docs/harness.md#repository-guides).
+- **`.agents/rules/*.md`** — repository conventions and generated references.
+- **`.agents/skills/<name>/SKILL.md`** and **`.claude/skills/<name>/SKILL.md`** — Harness discovers descriptions and loads instructions on demand, subject to [profile restrictions](docs/harness.md#repository-guides).
 
 Per-repo gating of skill discovery: `repo allow-skills <name> on|off`. Defaults to `on`.
 
@@ -304,7 +286,7 @@ Manage the bot's MCP tool registry at runtime — no code changes or restarts ne
 @Slackode tool disable my-tool
 ```
 
-Registry changes automatically restart the OpenCode server if it is running. Harness builds one capability per authorized MCP server on each turn, including follow-ups in an existing thread. A server can run locally over stdio or remotely over Streamable HTTP or SSE. No server-specific Python code is required.
+Harness builds one capability per authorized MCP server on each turn, including follow-ups in an existing thread. A server can run locally over stdio or remotely over Streamable HTTP or SSE. No server-specific Python code is required.
 
 **MCP credentials are shared per server, even when setup happens in a DM.** Every permitted caller uses the account connected to that registration. Reauthorizing it changes the identity for everyone. A method allowlist alone cannot restrict which records that account can read.
 
@@ -368,9 +350,8 @@ By default a server exposes all of its tools to the agent. You can restrict that
 @Slackode tool allow my-server all                     # reset to all tools
 ```
 
-Click **Configure tools** after authorizing a server or from `tool list`. Slack shows the current selection, including wildcard matches. Saving an unchanged list preserves existing wildcard rules. Clearing every checkbox hides every method. Selecting all restores access to current and future methods. Configured OpenCode servers restart after changes. Harness reads the current rules each turn and checks them again before a call.
+Click **Configure tools** after authorizing a server or from `tool list`. Slack shows the current selection, including wildcard matches. Saving an unchanged list preserves existing wildcard rules. Clearing every checkbox hides every method. Selecting all restores access to current and future methods. Harness reads the current rules each turn and checks them again before a call.
 
-OpenCode disables each server's tools globally (`servername_*: false`) and re-enables the allowed ones per agent variant (`servername_toolname: true`). Harness filters methods before exposing their schemas and instructions to the model.
 
 ### Interrupted Harness tool calls
 
@@ -411,53 +392,15 @@ To set it up, a Linear workspace admin creates an app under **Settings → API �
 
 Linear uses the `linear` surface's default tools, set from Slack by an admin: `config set tools linear,sentry --surface linear`. It answers from the default repo.
 
-For Harness threads, [Linear webhook and reply recovery](docs/harness.md#linear-webhook-and-reply-recovery) needs a persistent application database. Set `CONFIG_ENCRYPTION_KEY` before enabling it to protect pending questions and answers.
+[Linear webhook and reply recovery](docs/harness.md#linear-webhook-and-reply-recovery) needs a persistent application database. Set `CONFIG_ENCRYPTION_KEY` before enabling it to protect pending questions and answers.
 
 ## Architecture
 
-```
-┌──────────────────────────────────────────────────────────┐
-│  Docker Container                                        │
-│                                                          │
-│  ┌──────────────┐    ┌──────────────────┐                │
-│  │  Slack Bot    │───>│  OpenCode Server │ (Q&A, port    │
-│  │  (Node.js)   │<───│  (port 4096)     │  4100+ for    │
-│  └──────────────┘    └──────────────────┘  coding)       │
-│     │    │                  │                             │
-│     │    │    ┌─────────────┼──────────────┐              │
-│     │    │    │             │              │              │
-│     v    │    v             v              v              │
-│  ┌─────┐ │ ┌──────┐  ┌──────────┐  ┌───────────────┐    │
-│  │SQLite│ │ │Lance │  │ Repos    │  │ Knowledge MCP │    │
-│  │  DB  │ │ │  DB  │  │ + Rules  │  │ Server (stdio)│    │
-│  └─────┘ │ └──────┘  └──────────┘  └───────────────┘    │
-│     ▲         ▲                          │               │
-│     │         └──────────────────────────┘               │
-│     │         (indexes knowledge + memories)             │
-└──────────────────────────────────────────────────────────┘
-       │              │
-       v              v
-  Slack API     LLM Provider API
-  (Socket Mode) (configurable)
-```
+Slack mentions, direct messages, Linear webhooks and scheduled jobs enter the Node.js application. It checks access, reserves a conversation and leases a Python worker for each turn.
 
-The diagram shows the OpenCode path. [Harness](docs/harness.md) leases Python workers for turns and stores conversations in a separate SQLite database. The Node.js bot owns MCP connections, permissions and delivery.
-
-**Core components:**
-
-- **Slack Bot** — Bolt for JavaScript with Socket Mode. Handles @mentions, DMs, coding sessions, config/tool/repo/memory commands. Manages sessions in SQLite.
-- **OpenCode Server** — Agent runtime with tools (bash, read, grep, glob) and MCP servers. Multiple instances: one for Q&A (port 4096), one per active coding session (ports 4100+).
-- **Knowledge MCP Server** — Local stdio-based MCP server exposing `search_knowledge`, `recall_memories`, and `save_memory` tools. Registered automatically in all agents.
-- **SQLite** — Source of truth for sessions, channel config, tools, repos, memories, and knowledge.
-- **LanceDB** — Vector search index for semantic memory/knowledge retrieval. Embedded, on-disk, no server needed. Re-indexes knowledge from SQLite on a periodic interval (default 60s).
-
-**Agent types:**
-- `build` — Read-only Q&A (default)
-- `build-<tools>` — Q&A with MCP tools (e.g. `build-linear-sentry`)
-- `code` — Code-writing agent (used in coding sessions)
-- `context` — Generates repo context files
-- `enrich` — Fetches external context for coding sessions (tickets, errors)
-- `knowledge` — MCP server providing knowledge/memory tools (available to all agents)
+- **[Harness workers](harness/worker.py)** run the model with the current phase, repository scope and permitted tools. Coding sessions have separate Git worktrees.
+- **[MCP connections](src/agents/mcp.ts)** stay in Node.js. The broker checks permissions before forwarding tool calls. The knowledge server uses LanceDB for semantic search.
+- **[Storage and recovery](docs/harness.md#storage-and-recovery)** use two SQLite files. The application tracks permissions, sessions, schedules and delivery. Harness stores conversation history separately.
 
 ## Adding MCP tools
 
@@ -497,7 +440,7 @@ Use `tool add` from Slack (walks you through each field), or add entries to `too
 }
 ```
 
-For local MCP servers that require an API key, set `env` to the variable expected by the command and enable `envPassthrough`. Both runtimes wait for the key before starting the server. Omit both fields for a keyless server.
+For local MCP servers that require an API key, set `env` to the variable expected by the command and enable `envPassthrough`. Slackode waits for the key before starting the server. Omit both fields for a keyless server.
 ```json
 {
   "env": "MY_TOOL_API_KEY",
@@ -518,18 +461,16 @@ For local MCP servers that require an API key, set `env` to the variable expecte
 | `REPO_URL` | Yes | Git repo URL (e.g. `https://github.com/org/repo.git`) |
 | `GIT_TOKEN` | For private repos | PAT with repo read access |
 | `TARGET_REPO` | No | Display name override (derived from `REPO_URL` if not set) |
-| `AGENT_RUNTIME` | No | Default engine for new sessions. Defaults to `opencode`. See [Harness rollout controls](docs/harness.md) before selecting `harness`. |
 | `HARNESS_CODING_RECOVERY` | No | Set to `1` to checkpoint new Harness coding sessions for [owner-initiated recovery](docs/harness.md#coding-draft-recovery). Requires `CONFIG_ENCRYPTION_KEY`. |
 | `PROVIDER` | No | LLM provider (default: `github-copilot`) |
 | `MODEL` | No | Model ID (default: `claude-sonnet-4.6`) |
 | `COPILOT_TOKEN` | For github-copilot | GitHub Copilot OAuth token (`gho_...`) |
 | `CONFIG_ENCRYPTION_KEY` | No | 64-char hex key for tool API keys, [pending Slack replies](docs/harness.md#slack-reply-recovery) and [pending Linear requests and replies](docs/harness.md#linear-webhook-and-reply-recovery) on Harness. Without it, pending payloads are stored as plaintext. |
-| `OPENCODE_URL` | No | OpenCode server URL (default: `http://127.0.0.1:4096`) |
 | `SESSIONS_DB_PATH` | No | Path to sessions SQLite DB |
 
 ### Providers
 
-Both runtimes use `PROVIDER` and `MODEL`. The table lists example configurations.
+Harness uses `PROVIDER` and `MODEL`. The table lists example configurations.
 
 | Provider | `PROVIDER` | Example `MODEL` | Required env var |
 |----------|-----------|-----------------|-----------------|
@@ -540,21 +481,18 @@ Both runtimes use `PROVIDER` and `MODEL`. The table lists example configurations
 | OpenRouter | `openrouter` | `anthropic/claude-sonnet-4` | `OPENROUTER_API_KEY` |
 | Google Vertex AI | `google-vertex-ai` | `claude-sonnet-4-5` | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` |
 
-For the full list, see the [OpenCode providers docs](https://opencode.ai/docs/providers).
-
 ## Volumes
 
 | Volume | Container path | Purpose |
 |--------|---------------|---------|
 | `repo-cache` | `/app/repo` | Default cloned repo |
 | `repos-cache` | `/app/repos` | Additional repos (multi-repo) |
-| `opencode-data` | `/home/appuser/.local/share/opencode` | Application state, Harness history and OpenCode snapshots |
-| `opencode-local` | `/app/opencode-data` | Writable OpenCode database for new and existing OpenCode threads |
+| `opencode-data` | `/home/appuser/.local/share/slackode` | Application state and Harness history. The volume keeps its original name for upgrades. |
 | `knowledge-cache` | `/app/knowledge` | LanceDB vector index |
 
 ## Development
 
-For local Harness development, run `npm run setup:harness` and `npm run test:harness`. See [setup, storage and rollback](docs/harness.md) and the [reusable agent dispatcher](docs/harness.md#reusing-the-dispatcher).
+For local development, run `npm ci`, `npm run setup:harness`, `npm test` and `npm run test:harness`. See [setup, storage and rollback](docs/harness.md) and the [reusable agent dispatcher](docs/harness.md#reusing-the-dispatcher).
 
 Production-style build:
 
@@ -566,16 +504,15 @@ docker compose up --build
 
 ### Local iteration (`npm run dev:local`)
 
-For fast local debugging without rebuilding the container, `scripts/dev.sh` runs slackode + opencode against a checkout under `.local/` (gitignored):
+For fast local debugging without rebuilding the container, `scripts/dev.sh` runs Slackode against a checkout under `.local/` (gitignored):
 
 ```bash
 npm run dev:local
 ```
 
 What the script does:
-- Loads `.env` and resolves `REPO_DIR`, `REPOS_BASE_DIR`, `SESSIONS_DB_PATH`, `BASE_CONFIG_PATH`, `TOOLS_SEED_PATH` to paths under `.local/`.
+- Loads `.env` and resolves `REPO_DIR`, `REPOS_BASE_DIR`, `SESSIONS_DB_PATH`, `TOOLS_SEED_PATH` to paths under `.local/`.
 - Clones `REPO_URL` into `.local/repo` on first run.
-- Pins opencode to the version baked into the Dockerfile (the system install) by default. Override with `OPENCODE_PIN=<ver>` to reproduce a specific version's behavior — place the binary at `.local/bin/opencode-<ver>` and dev.sh will symlink it.
 - When `PROVIDER=amazon-bedrock`, resolves AWS credentials from your active CLI session via `aws configure export-credentials --format env` and exports them — no need to paste keys into `.env`.
 - Execs `tsx src/index.ts` directly (not via `npm`) so `SIGINT` propagates cleanly and the shutdown handler can fully run.
 
@@ -588,13 +525,9 @@ Source layout:
 ```
 src/
 ├── index.ts                # Bolt app, Socket Mode, action handlers, startup
-├── agents/                 # Runtime routing, Harness workers, permissions and tools
-├── opencode.ts             # OpenCode SDK client
-├── opencode-stream.ts      # SSE event loop: tracks text, tools, skills, tokens, diagnostics
-├── opencode-config.ts      # Generates opencode.json from DB (agents, MCP, tools, skill enable)
-├── opencode-server.ts      # Spawns/stops/restarts OpenCode server processes
+├── agents/                 # Harness workers, permissions and tools
 ├── context-gen.ts          # Auto-generates repo context files
-├── context-prefix.ts       # Builds mode-specific system prompts (Q&A, coding, planning)
+├── context-prefix.ts       # Adds surface and thread context to each turn
 ├── sessions.ts             # Thin re-export shim — all DB code lives in src/db/
 ├── repo-config.ts          # Prepares shared checkouts and coding worktrees
 ├── gdocs-sync.ts           # Google Docs → knowledge background sync
@@ -603,10 +536,10 @@ src/
 ├── crypto.ts               # AES-256-GCM encrypt/decrypt for keys + OAuth tokens
 ├── coding-session.ts       # Worktree management, PR creation, session lifecycle
 ├── repo-manager.ts         # Multi-repo clone, pull, context generation
-├── constants.ts            # Action IDs, ports, timeouts
+├── constants.ts            # Action IDs, limits, timeouts
 ├── db/                     # Per-domain SQLite modules (replaced 1500-line sessions.ts)
 │   ├── index.ts            # Schema bootstrap + getDb + closeDb + AuthType
-│   ├── sessions.ts         # thread → opencode session_id mapping
+│   ├── sessions.ts         # thread → Harness session ID mapping
 │   ├── channels.ts         # Per-channel agent / tools / config / repo
 │   ├── tools.ts            # MCP tool registry
 │   ├── oauth.ts            # OAuth state + pending PKCE states
@@ -647,13 +580,12 @@ src/
 **Container isolation**
 - Runs as non-root (`appuser`) with a read-only filesystem
 - Explicit tmpfs mounts for `/tmp` and runtime directories
-- OpenCode servers bind to `127.0.0.1` — not accessible outside the container
 - Coding sessions use isolated git worktrees
 
 **Credential handling**
 - Git credentials supplied via `GIT_ASKPASS` — never in URLs or `.git/config`
 - Tool API keys encrypted with AES-256-GCM when `CONFIG_ENCRYPTION_KEY` is set
-- Copilot auth written with `printf` to avoid shell interpretation
+- The inference worker receives provider credentials through its environment
 
 **Input validation**
 - User questions wrapped in `<user_question>` tags with anti-injection instructions
