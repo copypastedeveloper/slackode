@@ -37,18 +37,20 @@ export function getKnowledgeById(id: number): KnowledgeRow | undefined {
 
 export function getKnowledgeByTitle(
   title: string,
-  scope?: string,
+  scope: string,
   scopeKey?: string,
 ): KnowledgeRow | undefined {
-  if (scope && scopeKey !== undefined) {
-    return getDb()
-      .prepare("SELECT * FROM knowledge WHERE title = ? AND scope = ? AND scope_key IS ?")
-      .get(title, scope, scopeKey ?? null) as KnowledgeRow | undefined;
-  }
-  // Search across all scopes, return first match
   return getDb()
-    .prepare("SELECT * FROM knowledge WHERE title = ? ORDER BY updated_at DESC LIMIT 1")
-    .get(title) as KnowledgeRow | undefined;
+    .prepare("SELECT * FROM knowledge WHERE title = ? AND scope = ? AND scope_key IS ?")
+    .get(title, scope, scopeKey ?? null) as KnowledgeRow | undefined;
+}
+
+/** Resolve titles only among entries visible in this Slack conversation. */
+export function findChannelKnowledge(channelId: string, idOrTitle: string): KnowledgeRow | undefined {
+  const id = /^#?(\d+)$/.exec(idOrTitle);
+  return getDb().prepare(`SELECT * FROM knowledge WHERE ${id ? "id" : "title"} = ?
+    AND (scope <> 'channel' OR scope_key = ?) ORDER BY updated_at DESC LIMIT 1`)
+    .get(id ? Number(id[1]) : idOrTitle, channelId) as KnowledgeRow | undefined;
 }
 
 export function updateKnowledge(id: number, content: string, updatedBy: string): boolean {

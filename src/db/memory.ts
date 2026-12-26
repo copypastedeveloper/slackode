@@ -1,5 +1,13 @@
 import { getDb } from "./index.js";
 
+/** Slack commands and the model must search the same audience. */
+export function memoryScopes(repoName?: string, channelId?: string) {
+  const scopes: { scope: string; scope_key?: string }[] = [{ scope: "global" }];
+  if (repoName) scopes.push({ scope: "repo", scope_key: repoName });
+  if (channelId) scopes.push({ scope: "channel", scope_key: channelId });
+  return scopes;
+}
+
 export interface MemoryRow {
   id: number;
   content: string;
@@ -53,10 +61,10 @@ export function getMemoriesForContext(
     .all(...params, limit) as MemoryRow[];
 }
 
-export function deleteMemory(id: number, userId: string): boolean {
-  // Allow deletion if the user created it OR if it was created by 'agent'
+export function deleteMemory(id: number, userId: string, channelId: string): boolean {
   const result = getDb()
-    .prepare("DELETE FROM memories WHERE id = ? AND (created_by = ? OR created_by = 'agent')")
-    .run(id, userId);
+    .prepare(`DELETE FROM memories WHERE id = ? AND (created_by = ? OR created_by = 'agent')
+      AND (scope <> 'channel' OR scope_key = ?)`)
+    .run(id, userId, channelId);
   return result.changes > 0;
 }

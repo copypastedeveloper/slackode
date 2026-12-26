@@ -5,7 +5,7 @@ import path from "node:path";
 import { getClient, createSession, getBaseUrl, autoAllowPermission } from "./opencode.js";
 import { openStream } from "./opencode-stream.js";
 
-const CONTEXT_FILE_NAMES = [
+export const CONTEXT_FILE_NAMES = [
   ".opencode/rules/repo-overview.md",
   ".opencode/rules/directory-map.md",
   ".opencode/rules/key-abstractions.md",

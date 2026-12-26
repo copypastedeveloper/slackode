@@ -10,6 +10,7 @@
     "dev": "tsx src/index.ts",
     "dev:local": "./scripts/dev.sh",
     "setup:harness": "uv venv --allow-existing --python 3.13 .local/harness-venv && uv pip install --python .local/harness-venv/bin/python -r harness/requirements.txt",
+    "test:harness": "node --import tsx --test --test-concurrency=2 \"test/harness/*.test.{ts,mjs}\" && \"${HARNESS_PYTHON:-.local/harness-venv/bin/python}\" -I -m unittest discover -s test/harness",
     "test": "node --import tsx --test \"src/**/*.test.ts\""
   },
   "dependencies": {

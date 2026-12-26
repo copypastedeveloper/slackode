@@ -12,7 +12,7 @@ const { attachedFiles, rememberFiles } = await import("../db/session-files.js");
 function file(id: string): SlackFile {
   return {
     id, name: "image.png", mimetype: "image/png", filetype: "png", size: 1,
-    url_private: `https://files.example.com/${id}`,
+    url_private: `https://files.slack.com/${id}`,
   };
 }
 
@@ -26,6 +26,15 @@ function downloads(t: TestContext) {
 }
 
 describe("Slack turn attachments", () => {
+  it("withholds the bot token from unexpected download origins", async (t) => {
+    const { client, fetch } = downloads(t);
+    for (const url of ["https://files.slack.com.example.org/a", "http://files.slack.com/a"]) {
+      const result = await downloadTurnFiles(client, [{ ...file("A"), url_private_download: url }], []);
+      assert.deepEqual(result.keys, []);
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+  });
+
   it("sends each file once, picks up new thread files and honors a deliberate re-share", async (t) => {
     const { client, ids } = downloads(t);
     const a = file("A"), b = file("B"), c = file("C");

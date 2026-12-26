@@ -46,6 +46,23 @@ export function getDb(): Database.Database {
     for (const name of ["revision", "history_id", "other_history_id", "legacy_thread"]) {
       if (!historyColumns.some(c => c.name === name)) db.exec(`ALTER TABLE harness_sessions ADD COLUMN ${name} TEXT`);
     }
+    // A tool may have accepted a write before returning its receipt or
+    // before the bot acknowledged the conversation containing that receipt.
+    db.exec(`CREATE TABLE IF NOT EXISTS harness_tool_writes (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      candidate TEXT NOT NULL,
+      server TEXT NOT NULL,
+      method TEXT NOT NULL,
+      started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      returned INTEGER NOT NULL DEFAULT 0,
+      resolution TEXT CHECK(resolution IN ('applied','absent')),
+      resolved_by TEXT,
+      resolved_at INTEGER,
+      notified INTEGER NOT NULL DEFAULT 0
+    )`);
+    db.exec(`CREATE INDEX IF NOT EXISTS harness_tool_holds
+      ON harness_tool_writes(session_id, server, method) WHERE notified = 0`);
     // A placeholder may be visible in Slack before its timestamp reaches this process.
     db.exec(`CREATE TABLE IF NOT EXISTS slack_question_posts (
       id TEXT PRIMARY KEY,
@@ -256,7 +273,18 @@ export function getDb(): Database.Database {
       container_id TEXT,
       started_at INTEGER NOT NULL DEFAULT (unixepoch())
     )`);
+    // Keep potentially large, encrypted drafts out of ordinary session lookups.
+    db.exec(`CREATE TABLE IF NOT EXISTS harness_coding_drafts (
+      thread_key TEXT PRIMARY KEY REFERENCES coding_sessions(thread_key) ON DELETE CASCADE,
+      session_id TEXT UNIQUE NOT NULL,
+      payload TEXT NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL
+    )`);
     db.transaction(() => {
+      for (const column of ["plan_block_id", "pr_block_id", "pr_head"]) {
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('coding_sessions') WHERE name=?").get(column)) {
+          db.exec(`ALTER TABLE coding_sessions ADD COLUMN ${column} TEXT`);
+        }
+      }
       for (const table of ["sessions", "coding_sessions"]) {
         if (!db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'attached_files'").get(table)) {
           db.exec(`ALTER TABLE ${table} ADD COLUMN attached_files TEXT NOT NULL DEFAULT '[]'`);

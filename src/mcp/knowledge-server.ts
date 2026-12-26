@@ -81,7 +81,7 @@ server.tool(
   },
   async ({ query, scope, scope_key }) => {
     if (query) {
-      const results = await searchMemories(query, scope, scope_key);
+      const results = await searchMemories(query, [{ scope, scope_key }]);
 
       if (results.length === 0) {
         return {

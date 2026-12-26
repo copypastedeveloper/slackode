@@ -15,6 +15,7 @@ import { Action } from "../constants.js";
 import { unwrapSlackLink } from "../utils/formatting.js";
 import { hasRole } from "../db/permissions.js";
 import { markSetupMessage } from "../db/slack-threads.js";
+import { pendingWrites, reconcileWrite, writeLabel } from "../agents/tool-writes.js";
 
 /** Would this tool be included in the generated config? */
 function isToolActive(tool: ToolRow): boolean {
@@ -419,6 +420,35 @@ export async function handleToolCommand(
   if (!match) return null;
 
   const sub = match[1].trim();
+
+  if (/^(pending|reconcile)\b/i.test(sub)) {
+    if (!hasRole(userId, "admin")) return "An admin must review interrupted tool calls.";
+    if (!channelId.startsWith("D")) return "Send this command in a direct message to the bot.";
+    const { isHarnessRunning } = await import("../agents/harness.js");
+    const list = /^pending(?:\s+([1-9]\d{0,5}))?$/i.exec(sub);
+    if (list) {
+      const pending = pendingWrites().filter(row => !isHarnessRunning(row.session_id));
+      if (!pending.length) return "No pending tool calls need review.";
+      const page = Number(list[1] ?? 1);
+      const start = (page - 1) * 10;
+      if (start >= pending.length) return "No more pending calls. Use `tool pending` for the first page.";
+      return [
+        "Check the service's activity log and confirm the call has finished. Leave uncertain calls pending.",
+        "Use `tool reconcile <receipt> applied` or `tool reconcile <receipt> absent` after verification.",
+        ...pending.slice(start, start + 10).map(row =>
+          `• \`${row.id}\` ${writeLabel(row.server)}.${writeLabel(row.method)} ${new Date(row.started_at * 1000).toISOString()} ` +
+          (row.returned ? "(reply received, turn interrupted)" : "(no confirmed reply)")),
+        ...(pending.length > start + 10 ? [`Use \`tool pending ${page + 1}\` for the next page.`] : []),
+      ].join("\n");
+    }
+    const confirm = /^reconcile\s+([a-f\d-]{36})\s+(applied|absent)$/i.exec(sub);
+    if (!confirm) return "Use `tool pending` or `tool reconcile <receipt> applied|absent`.";
+    const result = reconcileWrite(confirm[1].toLowerCase(), confirm[2].toLowerCase() as "applied" | "absent",
+      userId, isHarnessRunning);
+    if (result === "active") return "The session is still active. Check again after it finishes.";
+    if (result === "missing") return "No pending tool call matches this receipt.";
+    return `Recorded ${confirm[2].toLowerCase()} for ${confirm[1]}. No request was sent to the service.`;
+  }
 
   // ── tool list ──
   if (/^list$/i.test(sub)) {

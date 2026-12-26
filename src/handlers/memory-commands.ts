@@ -11,6 +11,7 @@ import {
   addMemory,
   deleteMemory,
   getMemoriesForContext,
+  memoryScopes,
   getChannelRepo,
   getDefaultRepo,
   type MemoryRow,
@@ -70,7 +71,7 @@ export async function handleMemoryCommand(
   if (recall) {
     const query = recall[1].trim();
     if (!query) return "Please provide a search query.";
-    const results = await vectorSearchMemories(query);
+    const results = await vectorSearchMemories(query, memoryScopes(resolveRepoName(channelId), channelId));
     if (results.length === 0) return `No memories found matching "${query}".`;
     const lines = results.map((m) => {
       const scope = m.scope_key ? `${m.scope}:${m.scope_key}` : m.scope;
@@ -86,7 +87,7 @@ export async function handleMemoryCommand(
   const forget = command.match(/^forget[:\s]\s*#?(\d+)$/i);
   if (forget) {
     const id = Number(forget[1]);
-    const removed = deleteMemory(id, userId);
+    const removed = deleteMemory(id, userId, channelId);
     if (removed) return `Memory \`#${id}\` deleted.`;
     return `Memory \`#${id}\` not found or you didn't create it.`;
   }

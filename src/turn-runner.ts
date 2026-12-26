@@ -1,5 +1,5 @@
 /** Surface-agnostic Q&A turn lifecycle. Deps are injected for testing; src/surfaces/run-turn.ts wires the real ones. */
-import type { AskQuestionOpts, AskResult } from "./opencode.js";
+import type { AskQuestionOpts, AskResult } from "./agents/client.js";
 import { requestStop, type ActiveRun } from "./run-registry.js";
 import type { Surface } from "./surfaces/types.js";
 import type { ConversationContext } from "./conversation-context.js";
@@ -10,7 +10,7 @@ import type { ScopeConfig } from "./scope-config.js";
 export interface TurnRunnerDeps {
   ask: (opts: AskQuestionOpts) => Promise<AskResult>;
   abortServerSide: (sessionId: string) => Promise<void>;
-  isRestarting: () => boolean;
+  isRestarting: (threadKey: string, scopeId: string) => boolean;
   waitForRestart: () => Promise<void>;
   sessions: {
     getOrCreate: (threadKey: string, scopeId: string) => Promise<{ sessionId: string; isNew: boolean }>;
@@ -99,7 +99,7 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
   }
 
   async function runNext(surface: Surface, request: TurnRequest, t: Thread, generation: number): Promise<TurnOutcome> {
-    while (deps.isRestarting()) {
+    while (deps.isRestarting(surface.threadKey, surface.scopeId)) {
       if (!request.waitForRestart) {
         await surface.restarting?.();
         return "restarting";
@@ -126,7 +126,6 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
     t.runKey = runKey;
     // A stopThread that landed while the session resolved found no run to stop.
     if (generation !== t.generation) stop(run);
-    surface.begin?.();
 
     const scope = deps.resolveScope(surface.kind, surface.scopeId);
     const context: ConversationContext = {
@@ -157,6 +156,7 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
     let result: AskResult | undefined;
     let onSuccess: (() => void) | undefined;
     try {
+      surface.begin?.(sessionId);
       if (!run.stopRequested && request.prepareAttachments) {
         const prepared = await request.prepareAttachments(sessionId);
         askOpts.files = prepared.files;
@@ -164,6 +164,16 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
         onSuccess = prepared.onSuccess;
       }
       if (!run.stopRequested) {
+        if (surface.stageReply) {
+          askOpts.onCommit = answer => {
+            surface.stageReply!(answer.text, { sessionId, capped: !!answer.capped });
+            if (answer.compacted) deps.sessions.setCompacted(threadKey, true);
+            if (!answer.capped && onSuccess) {
+              onSuccess();
+              onSuccess = undefined;
+            }
+          };
+        }
         try {
           result = await deps.ask(askOpts);
         } catch (err) {
@@ -171,7 +181,7 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
           if (!(run.stopRequested && aborted)) {
             // If the server is restarting (tool config change killed it mid-flight),
             // wait for the restart to finish and retry once.
-            if (!deps.isRestarting()) throw err;
+            if (!deps.isRestarting(surface.threadKey, surface.scopeId)) throw err;
             surface.progress?.("_Reconfiguring... I'll pick back up in a moment._");
             await deps.waitForRestart();
             budget.deadlineAt = Date.now() + deps.turnCapMs;
@@ -182,7 +192,7 @@ export function createTurnRunner(deps: TurnRunnerDeps) {
     } finally {
       deps.runs.remove(runKey);
       // A turn that didn't answer still owes the full instructions to the next one.
-      if (needsFullContext && (!result || run.stopRequested)) {
+      if (needsFullContext && (!result || result.failed || run.stopRequested)) {
         deps.sessions.setCompacted(threadKey, true);
       }
       if (run.stopRequested) {

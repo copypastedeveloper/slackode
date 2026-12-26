@@ -1,6 +1,5 @@
 /**
- * Download Slack file attachments and convert to base64 data URIs
- * for passing to OpenCode as FilePartInput.
+ * Download Slack file attachments for either runtime.
  */
 import { createHash } from "node:crypto";
 import type { WebClient } from "@slack/web-api";
@@ -15,24 +14,14 @@ export interface SlackFile {
   filetype: string;
 }
 
-import type { ConvertedFile } from "../attachments.js";
-
-/** Default MIME types accepted for model-facing file attachments. */
-export const MODEL_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-  "application/pdf",
-]);
+import { MAX_FILE_SIZE_BYTES, MODEL_MIMES, type ConvertedFile } from "../attachments.js";
+export { MODEL_MIMES };
 
 /** MIME types for text/markdown file imports. */
 export const TEXT_MIMES = new Set([
   "text/plain",
   "text/markdown",
 ]);
-
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 /**
  * Filter files by an allowed MIME set and size limit.
@@ -76,36 +65,16 @@ async function downloadAsDataUri(file: SlackFile, client: WebClient): Promise<Co
 
   console.log(`Downloading file: ${file.name} (${file.mimetype}, ${file.size} bytes)`);
 
-  // Use the WebClient's token for auth. The WebClient exposes the token
-  // indirectly — extract it to use with fetch.
-  // Slack requires the Bearer token and won't redirect to login if the
-  // token has files:read scope.
-  const token = (client as unknown as { token: string }).token;
-
-  const authHeaders = { Authorization: `Bearer ${token}` };
-
-  // Node's fetch strips the Authorization header on cross-origin redirects
-  // (per the Fetch spec). Slack's file URLs redirect cross-origin.
-  // Follow redirects manually to keep the auth header attached.
-  let response = await fetch(url, {
-    headers: authHeaders,
-    redirect: "manual",
-  });
-
-  let redirects = 0;
-  while ((response.status === 301 || response.status === 302 || response.status === 307 || response.status === 308) && redirects < 5) {
-    const location = response.headers.get("location");
-    if (!location) break;
-    // Re-attach auth header on redirect (fetch strips it cross-origin)
-    response = await fetch(location, {
-      headers: authHeaders,
-      redirect: "manual",
-    });
-    redirects++;
+  // Only Slack's file service gets the bot token. Let fetch strip it on
+  // cross-origin redirects to signed download URLs.
+  const origin = new URL(url).origin;
+  if (origin !== "https://files.slack.com" && origin !== "https://files.slack-gov.com") {
+    throw new Error("Unexpected Slack file origin");
   }
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${client.token}` } });
 
   if (!response.ok) {
-    throw new Error(`Failed to download ${file.name}: HTTP ${response.status} from ${url}`);
+    throw new Error(`Failed to download ${file.name}: HTTP ${response.status}`);
   }
 
   // Sanity check: make sure we got binary data, not an HTML error page

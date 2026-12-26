@@ -11,7 +11,7 @@
  */
 import {
   addKnowledge,
-  getKnowledgeById,
+  findChannelKnowledge,
   getKnowledgeByTitle,
   updateKnowledge,
   removeKnowledge,
@@ -64,14 +64,6 @@ function parseScope(flags: string | undefined, channelId: string): ScopeInfo {
   return { scope: "global", scopeKey: null, label: "global" };
 }
 
-function findEntry(idOrTitle: string): KnowledgeRow | undefined {
-  const idMatch = idOrTitle.match(/^#?(\d+)$/);
-  if (idMatch) {
-    return getKnowledgeById(Number(idMatch[1]));
-  }
-  return getKnowledgeByTitle(idOrTitle.trim());
-}
-
 export interface KnowledgeImportFile {
   filename: string;
   content: string;
@@ -93,8 +85,7 @@ export async function handleKnowledgeCommand(
       if (rows.length === 0) return `No knowledge entries for *${label}*.`;
       return `*Knowledge (${label}):*\n${rows.map(formatEntry).join("\n")}`;
     }
-    // No flag: show all
-    const rows = listKnowledge();
+    const rows = listKnowledge().filter(k => k.scope !== "channel" || k.scope_key === channelId);
     if (rows.length === 0) return "No knowledge entries yet. Use `knowledge add <title>: <content>` to create one.";
 
     const sections: string[] = [];
@@ -120,7 +111,7 @@ export async function handleKnowledgeCommand(
   // knowledge view <title-or-id>
   const viewMatch = command.match(/^knowledge\s+view\s+(.+)$/i);
   if (viewMatch) {
-    const entry = findEntry(viewMatch[1].trim());
+    const entry = findChannelKnowledge(channelId, viewMatch[1].trim());
     if (!entry) return `Knowledge entry "${viewMatch[1].trim()}" not found.`;
     const scope = entry.scope_key ? `${entry.scope}:${entry.scope_key}` : entry.scope;
     const date = new Date(entry.updated_at * 1000).toLocaleDateString();
@@ -128,7 +119,9 @@ export async function handleKnowledgeCommand(
   }
 
   // knowledge add [--global|--channel|--repo <name>] <title>: <content>
-  const addMatch = command.match(/^knowledge\s+add\s+(?:(--\S+(?:\s+\S+)?)\s+)?(.+?):\s*([\s\S]+)$/i);
+  // Only --repo takes an argument. Consuming the first word of a title
+  // after --channel would cause parseScope to fall back to a shared repo.
+  const addMatch = command.match(/^knowledge\s+add\s+(?:(--global|--channel|--repo\s+\S+)\s+)?(?!--)(.+?):\s*([\s\S]+)$/i);
   if (addMatch) {
     const { scope, scopeKey, label } = parseScope(addMatch[1], channelId);
     const title = addMatch[2].trim();
@@ -147,7 +140,7 @@ export async function handleKnowledgeCommand(
   // knowledge update <title-or-id>: <new content>
   const updateMatch = command.match(/^knowledge\s+update\s+(.+?):\s*([\s\S]+)$/i);
   if (updateMatch) {
-    const entry = findEntry(updateMatch[1].trim());
+    const entry = findChannelKnowledge(channelId, updateMatch[1].trim());
     if (!entry) return `Knowledge entry "${updateMatch[1].trim()}" not found.`;
     const content = updateMatch[2].trim();
     if (!content) return "Please provide new content.";
@@ -158,7 +151,7 @@ export async function handleKnowledgeCommand(
   // knowledge remove <title-or-id>
   const removeMatch = command.match(/^knowledge\s+remove\s+(.+)$/i);
   if (removeMatch) {
-    const entry = findEntry(removeMatch[1].trim());
+    const entry = findChannelKnowledge(channelId, removeMatch[1].trim());
     if (!entry) return `Knowledge entry "${removeMatch[1].trim()}" not found.`;
     removeKnowledge(entry.id);
     return `Knowledge \`#${entry.id}\` (*${entry.title}*) removed.`;

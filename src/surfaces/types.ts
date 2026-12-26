@@ -17,10 +17,12 @@ export interface Surface {
   queued?(): Promise<void>;
   /** Called often; the surface should throttle. */
   progress?(status: string): void;
-  begin?(): void;
+  begin?(sessionId: string): void;
   /** Always called once after `begin`, whether the turn answered, threw or was stopped. */
   end?(): Promise<void>;
   stopped?(): Promise<void>;
+  /** Synchronous local work in the same transaction as a Harness history commit. */
+  stageReply?(markdown: string, meta: { sessionId: string; capped: boolean }): void;
   /**
    * `capped`: best-effort answer cut short by the time limit.
    * `failed`: no real answer; `markdown` is a canned apology.

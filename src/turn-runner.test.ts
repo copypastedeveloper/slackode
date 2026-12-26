@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import type { AskQuestionOpts, AskResult } from "./opencode.js";
+import type { AskQuestionOpts, AskResult } from "./agents/client.js";
 import type { ActiveRun } from "./run-registry.js";
 import type { Surface } from "./surfaces/types.js";
 import type { ConversationContext } from "./conversation-context.js";

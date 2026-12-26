@@ -7,6 +7,7 @@ export const SessionStatus = {
   PLANNING: "planning",
   AWAITING_APPROVAL: "awaiting_approval",
   ACTIVE: "active",
+  SUSPENDED: "suspended",
 } as const;
 
 export type SessionStatusType = (typeof SessionStatus)[keyof typeof SessionStatus];
@@ -38,6 +39,7 @@ export interface CodingSessionRow {
   port: number;
   agent: string;
   opencode_session_id: string | null;
+  pr_head: string | null;
   status: string;
   created_at: number;
   last_activity_at: number;
@@ -81,25 +83,56 @@ export function saveCodingSession(opts: {
 
 export function updateCodingSessionAgent(threadKey: string, agent: string): void {
   getDb()
-    .prepare("UPDATE coding_sessions SET agent = ?, last_activity_at = unixepoch() WHERE thread_key = ?")
+    .prepare("UPDATE coding_sessions SET agent = ?, plan_block_id = NULL, pr_block_id = NULL, last_activity_at = unixepoch() WHERE thread_key = ?")
     .run(agent, threadKey);
 }
 
 export function updateCodingSessionStatus(threadKey: string, status: string): void {
   getDb()
-    .prepare("UPDATE coding_sessions SET status = ?, last_activity_at = unixepoch() WHERE thread_key = ?")
+    .prepare("UPDATE coding_sessions SET status = ?, plan_block_id = NULL, pr_block_id = NULL, last_activity_at = unixepoch() WHERE thread_key = ?")
     .run(status, threadKey);
 }
 
 export function updateCodingSessionOpencode(threadKey: string, sessionId: string): void {
   getDb()
-    .prepare("UPDATE coding_sessions SET opencode_session_id = ?, attached_files = '[]', last_activity_at = unixepoch() WHERE thread_key = ?")
+    .prepare("UPDATE coding_sessions SET opencode_session_id = ?, plan_block_id = NULL, pr_block_id = NULL, attached_files = '[]', last_activity_at = unixepoch() WHERE thread_key = ?")
     .run(sessionId, threadKey);
+}
+
+/** Bind only the plan that was actually posted for the current conversation. */
+export function offerCodingPlan(thread: string, channel: string, sessionId: string, agent: string, blockId: string): boolean {
+  return getDb().prepare(`UPDATE coding_sessions
+    SET status='awaiting_approval', plan_block_id=?, last_activity_at=unixepoch()
+    WHERE thread_key=? AND channel_id=? AND opencode_session_id=? AND agent=? AND status='planning'`)
+    .run(blockId, thread, channel, sessionId, agent).changes === 1;
+}
+
+/** Consume the exact Slack block once, before any asynchronous side effects. */
+export function decideCodingPlan(thread: string, channel: string, blockId: string, decision: "approve" | "revise" | "cancel") {
+  if (!blockId) return false;
+  const status = decision === "approve" ? SessionStatus.ACTIVE :
+    decision === "revise" ? SessionStatus.PLANNING : SessionStatus.AWAITING_APPROVAL;
+  return getDb().prepare(`UPDATE coding_sessions SET status=?, plan_block_id=NULL, last_activity_at=unixepoch()
+    WHERE thread_key=? AND channel_id=? AND status='awaiting_approval' AND plan_block_id=?`)
+    .run(status, thread, channel, blockId).changes === 1;
+}
+
+/** PR and Done share one offer. Old buttons expire on a new turn or suspension. */
+export function offerCodingPR(thread: string, channel: string, sessionId: string, block: string) {
+  return getDb().prepare(`UPDATE coding_sessions SET pr_block_id=?
+    WHERE thread_key=? AND channel_id=? AND opencode_session_id=? AND status='active'`)
+    .run(block, thread, channel, sessionId).changes === 1;
+}
+
+export function claimCodingPR(thread: string, channel: string, block: string) {
+  return !!block && getDb().prepare(`UPDATE coding_sessions SET pr_block_id=NULL
+    WHERE thread_key=? AND channel_id=? AND pr_block_id=? AND status='active'`)
+    .run(thread, channel, block).changes === 1;
 }
 
 export function touchCodingSession(threadKey: string): void {
   getDb()
-    .prepare("UPDATE coding_sessions SET last_activity_at = unixepoch() WHERE thread_key = ?")
+    .prepare("UPDATE coding_sessions SET last_activity_at = unixepoch(), pr_block_id = NULL WHERE thread_key = ?")
     .run(threadKey);
 }
 

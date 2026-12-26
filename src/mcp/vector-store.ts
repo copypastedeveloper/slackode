@@ -18,7 +18,6 @@ const DB_PATH = process.env.SESSIONS_DB_PATH ?? path.join(process.cwd(), "sessio
 const LANCE_DIR = process.env.LANCE_DIR ?? path.join(path.dirname(DB_PATH), ".lancedb");
 
 const EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
-const EMBEDDING_DIMS = 384;
 
 // ── Embedding pipeline (lazy singleton) ──
 
@@ -212,8 +211,8 @@ const KNOWLEDGE_INDEX_INTERVAL_MS = Number(process.env.KNOWLEDGE_INDEX_INTERVAL_
  * Returns the interval handle for cleanup.
  */
 export function startKnowledgeIndexSync(): NodeJS.Timeout {
-  // Fire-and-forget initial index
-  indexKnowledgeFiles().catch((err) =>
+  // Do not answer a cold-start search from an empty index.
+  initialKnowledgeIndex = indexKnowledgeFiles().catch((err) =>
     console.error("[vector] Initial knowledge index failed:", err),
   );
   return setInterval(() => {
@@ -223,11 +222,14 @@ export function startKnowledgeIndexSync(): NodeJS.Timeout {
   }, KNOWLEDGE_INDEX_INTERVAL_MS);
 }
 
+let initialKnowledgeIndex: Promise<void> | undefined;
+
 export async function searchKnowledge(
   query: string,
   scope?: string,
   limit = 10,
 ): Promise<Array<{ scope: string; file: string; chunk: string; score: number }>> {
+  await initialKnowledgeIndex;
   const conn = await getDb();
   const tableNames = await conn.tableNames();
   if (!tableNames.includes("knowledge")) return [];
@@ -292,7 +294,7 @@ async function syncMemoryIndex(): Promise<void> {
         if (rows.length > 0) {
           const maxId = Math.max(...rows.map((r: Record<string, unknown>) => r.id as number));
           lastIndexedMemoryId = maxId;
-          console.log(`[vector] Initialized memory watermark at #${lastIndexedMemoryId}`);
+          console.error(`[vector] Initialized memory watermark at #${lastIndexedMemoryId}`);
         }
       }
     } catch (err) {
@@ -314,7 +316,7 @@ async function syncMemoryIndex(): Promise<void> {
 
     if (newMemories.length === 0) return;
 
-    console.log(`[vector] Indexing ${newMemories.length} new memories...`);
+    console.error(`[vector] Indexing ${newMemories.length} new memories...`);
 
     const texts = newMemories.map((m) => {
       const parts = [m.content];
@@ -345,7 +347,7 @@ async function syncMemoryIndex(): Promise<void> {
     }
 
     lastIndexedMemoryId = newMemories[newMemories.length - 1].id;
-    console.log(`[vector] Indexed memories up to #${lastIndexedMemoryId}.`);
+    console.error(`[vector] Indexed memories up to #${lastIndexedMemoryId}.`);
   } finally {
     sqliteDb.close();
   }
@@ -353,10 +355,10 @@ async function syncMemoryIndex(): Promise<void> {
 
 export async function searchMemories(
   query: string,
-  scope?: string,
-  scopeKey?: string,
+  scopes: { scope?: string; scope_key?: string }[],
   limit = 15,
 ): Promise<Array<{ id: number; content: string; scope: string; scope_key: string; tags: string; created_at: number; score: number }>> {
+  if (!scopes.length) return [];
   await syncMemoryIndex();
 
   const conn = await getDb();
@@ -367,14 +369,17 @@ export async function searchMemories(
   const queryVec = await embed(query);
 
   const esc = (s: string) => s.replace(/'/g, "''");
-  const filters: string[] = [];
-  if (scope) filters.push(`scope = '${esc(scope)}'`);
-  if (scopeKey) filters.push(`scope_key = '${esc(scopeKey)}'`);
+  const filters = scopes.map(({ scope, scope_key }) => {
+    const terms: string[] = [];
+    if (scope) terms.push(`scope = '${esc(scope)}'`);
+    if (scope_key) terms.push(`scope_key = '${esc(scope_key)}'`);
+    return terms.join(" AND ");
+  }).filter(Boolean);
 
   const vectorSearch = table.search(queryVec) as lancedb.VectorQuery;
   let search = vectorSearch.distanceType("cosine").limit(limit);
   if (filters.length > 0) {
-    search = search.where(filters.join(" AND "));
+    search = search.where(filters.map(filter => `(${filter})`).join(" OR "));
   }
 
   const results = await search.toArray();
