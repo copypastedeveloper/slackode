@@ -3,6 +3,10 @@ dist/
 .env
 .DS_Store
 *.db
+*.db-wal
+*.db-shm
+.harness-lance/
+__pycache__/
 .context-sha
 # Logs
 logs

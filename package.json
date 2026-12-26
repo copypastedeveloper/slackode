@@ -9,6 +9,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "dev:local": "./scripts/dev.sh",
+    "setup:harness": "uv venv --allow-existing --python 3.13 .local/harness-venv && uv pip install --python .local/harness-venv/bin/python -r harness/requirements.txt",
     "test": "node --import tsx --test \"src/**/*.test.ts\""
   },
   "dependencies": {
@@ -17,11 +18,13 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@opencode-ai/sdk": "1.15.13",
     "@slack/bolt": "^4.6.0",
+    "@slack/web-api": "^7.14.1",
     "better-sqlite3": "^12.6.2",
     "croner": "^10.0.1",
     "googleapis": "^171.4.0",
     "markdown-to-slack-blocks": "^1.4.1",
-    "pretty-ms": "^9.3.0"
+    "pretty-ms": "^9.3.0",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

@@ -1,0 +1,2 @@
+pydantic-ai-harness[skills]==0.81.0
+pydantic-ai-slim[anthropic,bedrock,google,openai,openrouter]==2.81.0
